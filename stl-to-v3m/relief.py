@@ -52,6 +52,7 @@ def build_relief(
     depth_mm: float | None = None,
     resolution: int = DEFAULT_RESOLUTION,
     zero_mm: float = 0.0,
+    progress=None,
 ) -> Relief:
     """Scale uniformly in XY, scale Z on its own, then keep the max Z above the plane.
 
@@ -59,6 +60,8 @@ def build_relief(
     when width is omitted. Omit both to keep the mesh's own XY size. The zero
     plane is millimetres above the lowest point after orientation and scale;
     0 keeps the full model height.
+
+    ``progress(fraction)`` runs from 0 to 1 while the grid is rasterized.
     """
     if face not in FACES:
         raise ReliefError(f"Face must be one of {', '.join(FACES)}.")
@@ -106,7 +109,9 @@ def build_relief(
     zero = min(float(zero_mm), scaled_depth)
 
     nx, ny = grid_shape(size_x, size_y, resolution)
-    heights = rasterize_max_z(sized, size_x, size_y, nx, ny, zero)
+    if progress is not None:
+        progress(0.0)
+    heights = rasterize_max_z(sized, size_x, size_y, nx, ny, zero, progress)
     relief_z = float(heights.max()) if heights.size else 0.0
     return Relief(
         heights=heights,
@@ -140,6 +145,7 @@ def rasterize_max_z(
     nx: int,
     ny: int,
     zero: float,
+    progress=None,
 ) -> np.ndarray:
     """Maximum Z above ``zero`` in each cell, or 0 where the mesh misses the cell.
 
@@ -149,8 +155,12 @@ def rasterize_max_z(
     sample = 2
     gx, gy = nx * sample, ny * sample
     zbuf = np.full((gy, gx), -np.inf, dtype=np.float64)
-    for tri in tris:
+    count = int(tris.shape[0])
+    step = max(1, count // 40)
+    for index, tri in enumerate(tris):
         _splat_triangle(zbuf, tri, size_x, size_y)
+        if progress is not None and (index == count - 1 or index % step == 0):
+            progress((index + 1) / max(count, 1))
     vertices = tris.reshape(-1, 3)
     ix = np.clip(np.floor(vertices[:, 0] / size_x * gx).astype(np.int32), 0, gx - 1)
     iy = np.clip(np.floor(vertices[:, 1] / size_y * gy).astype(np.int32), 0, gy - 1)

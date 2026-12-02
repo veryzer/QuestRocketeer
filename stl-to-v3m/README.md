@@ -24,6 +24,8 @@ In the page:
 5. Set the zero plane, in mm above the lowest point. 0 keeps the full model height. Anything below the plane is dropped.
 6. Export V3M. The file is the same grid as the preview.
 
+Opening an STL, rebuilding the preview, and writing the V3M each show a progress bar that advances while that step is running.
+
 Changing the face or the quarter-turn sets the size and the zero plane back to the whole oriented model.
 
 The readout **X · Y · Z** is the relief in the file: footprint in X and Y, and the tallest cell above the zero plane.
@@ -51,36 +53,24 @@ The mesh is rasterized onto a regular grid. Each cell stores the maximum Z of th
 
 That grid is what the preview draws and what the V3M file contains.
 
-## V3M format assumptions
+## Why the first export imported empty
 
-V3M is Vectric's proprietary clipart format. Public file surveys (Filext, TrID) describe the common container, not a full height-grid specification. These notes are the assumptions this writer uses. **Nothing here was checked by importing a file into VCarve or Aspire.**
+James imported a file from the first writer into VCarve Desktop. It showed up in the Clipart browser and then imported as an empty component.
 
-Confirmed in public sources:
+The browser only needs a valid OLE file and `PreviewData/Preview3D_PNG`. That preview was a real PNG, so the file was listed. The heights were a plain float grid in a stream this app invented, `ReliefData/Relief`. VCarve does not read that stream.
 
-- Most `.v3m` files are OLE compound files (MS-CFB). They start with `D0 CF 11 E0 A1 B1 1A E1`.
-- The sections are named `ReliefData`, `VectorData`, `VersionData` and `PreviewData`.
-- Vectric's help says an imported V3M becomes one component, at the size stored in the file.
+A public Aspire job (Vectric's "Sweet Dreams" project file, a `.crv3d` compound file of the same kind) keeps each component's heights in `ModelObjects/ObjectData`, in an object named `rlfModelRelief`. There is no `Relief` stream. In that file the bytes after the name are a proprietary block: type field 5, then the bytes `38 96 fc 8a`, then a payload that uses every byte value about equally. It is not zlib, zstd, brotli or lz4, and it is not a repeating mask. PowerWhittle's public notes call `.v3m` / `.3dclip` height data encrypted. This app does not invent a cipher.
 
-Taken from public notes on Aspire `.crv3d` jobs, which use the same kind of container (PowerWhittle `re/SPEC.md`). Those names may not be what a V3M reader expects:
+The same job's `VectorData/MaterialSize` starts `uint32 8`, bytes `00 01`, then six float64 bounds. Z runs from minus the thickness up to 0. That job's numbers are inches because the job was set up in inches (13 × 6 × 0.75). There is no units flag in the record. A part that was merely in the wrong units would still be visible, about 25.4 times off, so the empty import was not the inch scale and not the Y direction.
 
-- `VersionData/Version`
-- `VectorData/MaterialSize`, with the observed prefix `uint32 8`, two zero bytes, then six little-endian float64 bounds
-- `PreviewData/Preview3D_PNG`, a greyscale thumbnail
+## What the file contains now
 
-Assumed, and not published as the V3M layout:
+Lengths stay millimetres, with no division by 25.4. Use a millimetre job in VCarve. The same grid is stored in three places:
 
-- `ReliefData/Relief` is a plain little-endian grid, version `uint32 1`, then `uint32` width and height in cells, then three `float64` sizes in mm (X, Y, max Z), then `float32` heights. Row 0 is minimum Y, column 0 is minimum X. Index `y * nx + x`. 0 is the base.
-- `VersionData/Version` is two `uint32` values: record version 1, then units code 1 for millimetres.
-- `MaterialSize` places the relief from `(0, 0, 0)` to `(width, height, depth)` mm, base at Z = 0. Aspire *jobs* have been seen with Z max at 0 and Z min at minus the stock thickness. A component may not use that.
-- No outline vectors are written. A real clipart file may require them.
-- Heights are not encrypted or compressed.
+- `ModelObjects/ObjectData` and `ReliefData/rlfModelRelief` hold the same `rlfModelRelief` object: pixel size, size in mm, float32 heights, and an opaque mask (every pixel 255). A Vectric relief with no opaque pixels draws nothing. Codec field 0 means this uncompressed grid. Vectric's own files use codec 5, which this writer does not emit.
+- `ReliefData/Relief` is the plain header plus the same float32 grid, so the grid can be read back without the object wrapper. Row 0 is minimum Y. Column 0 is minimum X. 0 is the base.
+- `MaterialSize` uses the public prefix. Z runs from `-depth` to 0, matching the modelling plane in the sample job (top of the stock at 0).
+- `PreviewData/Preview3D_PNG` is a greyscale picture of this grid, white at the tallest cell. That is the clipart thumbnail.
+- `VersionData/Version` is two `uint32` values (1, 1) and is not a Vectric license record.
 
-### Risks if VCarve rejects the file or sizes it wrong
-
-- Commercial `.v3m` / `.3dclip` height data inspected in public has looked encrypted or compressed. A plain grid may not import.
-- Stream names inside the four sections are guessed from `.crv3d` jobs, not from a V3M sample.
-- Lengths are written in millimetres, on purpose, with no division by 25.4. If the importer treats every length as inches, the part comes in 25.4 times too big and too tall.
-- Row order, the base value, and whether heights are `float32` or `float64` are not confirmed. Y might be mirrored.
-- Z in `MaterialSize` starts at 0 and goes up. If VCarve expects the top of the material at Z = 0, the relief may sit on the wrong side of the modelling plane.
-
-The unit tests open the file with `olefile`, check the compound-file signature and the four streams, and check that the relief header and grid round-trip. That does not mean VCarve can import it.
+**VCarve has not been run on this layout.** The structural tests check the streams, the object name, the opaque mask, the Z bounds, and that the grid round-trips. If VCarve only accepts codec 5, the component can still come in empty. That is the remaining risk, and it is the thing to retest.

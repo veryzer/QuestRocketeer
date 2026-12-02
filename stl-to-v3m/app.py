@@ -41,14 +41,23 @@ def reset_state() -> None:
         _state["triangles"] = 0
 
 
-def _store_stl(data: bytes, name: str) -> dict:
-    tris = load_stl(data)
+def _store_stl(data: bytes, name: str, progress=None) -> dict:
+    def reading(fraction: float) -> None:
+        if progress is not None:
+            progress(0.02 + 0.18 * fraction, "Reading STL")
+
+    tris = load_stl(data, reading)
     safe = Path(name).name or "relief.stl"
     with _state_lock:
         _state["tris"] = tris
         _state["name"] = safe
         _state["triangles"] = int(tris.shape[0])
-    relief = build_relief(tris, "+Z", 0, resolution=DEFAULT_RESOLUTION, zero_mm=0.0)
+
+    def building(fraction: float) -> None:
+        if progress is not None:
+            progress(0.22 + 0.78 * fraction, "Building relief")
+
+    relief = build_relief(tris, "+Z", 0, resolution=DEFAULT_RESOLUTION, zero_mm=0.0, progress=building)
     payload = _relief_json(relief)
     payload["name"] = safe
     payload["triangles"] = int(tris.shape[0])
@@ -67,14 +76,14 @@ def _current_tris() -> tuple[np.ndarray, str, int]:
     return tris, name, count
 
 
-def _relief_from_body(body: dict) -> Relief:
+def _relief_from_body(body: dict, progress=None) -> Relief:
     tris, _name, _count = _current_tris()
     face = str(body.get("face", "+Z"))
     turn = int(body.get("turn", 0))
     resolution = int(body.get("resolution", DEFAULT_RESOLUTION))
     zero = float(body.get("zero_mm", 0))
     if body.get("natural"):
-        return build_relief(tris, face, turn, resolution=resolution, zero_mm=0.0)
+        return build_relief(tris, face, turn, resolution=resolution, zero_mm=0.0, progress=progress)
     depth = body.get("depth_mm")
     depth_mm = None if depth is None else float(depth)
     if body.get("driver") == "height":
@@ -86,6 +95,7 @@ def _relief_from_body(body: dict) -> Relief:
             depth_mm=depth_mm,
             resolution=resolution,
             zero_mm=zero,
+            progress=progress,
         )
     return build_relief(
         tris,
@@ -95,6 +105,7 @@ def _relief_from_body(body: dict) -> Relief:
         depth_mm=depth_mm,
         resolution=resolution,
         zero_mm=zero,
+        progress=progress,
     )
 
 
@@ -145,6 +156,7 @@ class AppHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
+        self._streaming = False
         try:
             if path == "/api/open":
                 self._open()
@@ -155,7 +167,11 @@ class AppHandler(BaseHTTPRequestHandler):
             else:
                 self._send(404, "text/plain; charset=utf-8", b"Not found")
         except (StlError, ReliefError, ValueError, KeyError, json.JSONDecodeError) as exc:
-            self._send_json(400, {"error": str(exc)})
+            if self._streaming:
+                self._event({"error": str(exc)})
+                self._end_stream()
+            else:
+                self._send_json(400, {"error": str(exc)})
 
     def _open(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
@@ -163,31 +179,88 @@ class AppHandler(BaseHTTPRequestHandler):
             raise StlError("Choose an STL under 32 MB.")
         data = self.rfile.read(length)
         name = self.headers.get("X-Filename", "model.stl")
-        self._send_json(200, _store_stl(data, name))
+        self._begin_stream()
+        self._event({"progress": 0.01, "step": "Reading STL"})
+        payload = _store_stl(data, name, self._report)
+        payload["progress"] = 1
+        payload["step"] = "Building relief"
+        self._event(payload)
+        self._end_stream()
 
     def _preview(self) -> None:
         body = self._json()
-        relief = _relief_from_body(body)
+        self._begin_stream()
+        self._event({"progress": 0.01, "step": "Building relief"})
+        relief = _relief_from_body(body, self._progress("Building relief", start=0.02, span=0.96))
         _tris, name, count = _current_tris()
         payload = _relief_json(relief)
         payload["name"] = name
         payload["triangles"] = count
         payload["face"] = str(body.get("face", "+Z"))
         payload["turn"] = int(body.get("turn", 0))
-        self._send_json(200, payload)
+        payload["progress"] = 1
+        payload["step"] = "Building relief"
+        self._event(payload)
+        self._end_stream()
 
     def _export(self) -> None:
         body = self._json()
-        relief = _relief_from_body(body)
+        self._begin_stream()
+        self._event({"progress": 0.01, "step": "Building relief"})
+        relief = _relief_from_body(body, self._progress("Building relief", start=0.02, span=0.62))
         _tris, name, _count = _current_tris()
-        blob = write_v3m(relief.heights, relief.width_mm, relief.height_mm, relief.relief_z_mm)
+
+        def writing(fraction: float) -> None:
+            self._progress("Writing V3M", start=0.66, span=0.33)(fraction)
+
+        blob = write_v3m(relief.heights, relief.width_mm, relief.height_mm, relief.relief_z_mm, writing)
         filename = _export_name(name)
+        self._event(
+            {
+                "progress": 1,
+                "step": "Writing V3M",
+                "filename": filename,
+                "file_b64": base64.b64encode(blob).decode("ascii"),
+            }
+        )
+        self._end_stream()
+
+    def _progress(self, step: str, start: float = 0.0, span: float = 1.0):
+        def report(fraction: float) -> None:
+            self._report(start + span * float(fraction), step)
+
+        return report
+
+    def _report(self, fraction: float, step: str) -> None:
+        percent = int(float(fraction) * 100)
+        if percent == getattr(self, "_last_percent", -1) and step == getattr(self, "_last_step", None):
+            return
+        self._last_percent = percent
+        self._last_step = step
+        self._event({"progress": round(float(fraction), 4), "step": step})
+
+    def _begin_stream(self) -> None:
         self.send_response(200)
-        self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(len(blob)))
-        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
-        self.wfile.write(blob)
+        self._streaming = True
+        self._last_percent = -1
+        self._last_step = None
+
+    def _event(self, payload: dict) -> None:
+        line = (json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8")
+        self.wfile.write(b"%X\r\n" % len(line))
+        self.wfile.write(line)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
+    def _end_stream(self) -> None:
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+        self._streaming = False
 
     def _json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))

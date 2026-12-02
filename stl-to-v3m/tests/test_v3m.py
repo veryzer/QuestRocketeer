@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import struct
@@ -21,7 +22,7 @@ from app import AppHandler, reset_state  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 from relief import build_relief, grid_shape  # noqa: E402
 from stl_mesh import load_stl  # noqa: E402
-from v3m_format import UNITS_MILLIMETRES, parse_relief_stream, write_v3m  # noqa: E402
+from v3m_format import UNITS_MILLIMETRES, parse_model_relief, parse_relief_stream, write_v3m  # noqa: E402
 
 
 def plate(z: float, size: float = 10.0) -> np.ndarray:
@@ -176,6 +177,8 @@ class V3mTests(unittest.TestCase):
         try:
             names = {"/".join(path) for path in ole.listdir()}
             self.assertIn("ReliefData/Relief", names)
+            self.assertIn("ReliefData/rlfModelRelief", names)
+            self.assertIn("ModelObjects/ObjectData", names)
             self.assertIn("VectorData/MaterialSize", names)
             self.assertIn("VersionData/Version", names)
             self.assertIn("PreviewData/Preview3D_PNG", names)
@@ -187,13 +190,23 @@ class V3mTests(unittest.TestCase):
             self.assertAlmostEqual(height_mm, 8.0)
             self.assertAlmostEqual(depth, height)
             self.assertTrue(np.allclose(parsed, grid))
+            model = ole.openstream("ModelObjects/ObjectData").read()
+            self.assertIn(b"rlfModelRelief", model)
+            self.assertEqual(model, ole.openstream("ReliefData/rlfModelRelief").read())
+            mx, my, mwidth, mheight, mdepth, mgrid = parse_model_relief(model)
+            self.assertEqual((mx, my), (nx, ny))
+            self.assertAlmostEqual(mwidth, 12.5)
+            self.assertAlmostEqual(mheight, 8.0)
+            self.assertAlmostEqual(mdepth, height)
+            self.assertTrue(np.allclose(mgrid, grid))
             material = ole.openstream("VectorData/MaterialSize").read()
-            marker, _pad0, _pad1, x0, y0, z0, x1, y1, z1 = struct.unpack("<IBB6d", material)
+            marker, pad0, pad1, x0, y0, z0, x1, y1, z1 = struct.unpack("<IBB6d", material)
             self.assertEqual(marker, 8)
-            self.assertEqual((x0, y0, z0), (0.0, 0.0, 0.0))
+            self.assertEqual((pad0, pad1), (0, 1))
+            self.assertEqual((x0, y0, z1), (0.0, 0.0, 0.0))
+            self.assertAlmostEqual(z0, -height)
             self.assertAlmostEqual(x1, 12.5)
             self.assertAlmostEqual(y1, 8.0)
-            self.assertAlmostEqual(z1, height)
             version, units = struct.unpack("<II", ole.openstream("VersionData/Version").read())
             self.assertEqual(version, 1)
             self.assertEqual(units, UNITS_MILLIMETRES)
@@ -239,6 +252,7 @@ class AppFlowTests(unittest.TestCase):
         page = urllib.request.urlopen(self._url("/")).read().decode("utf-8")
         self.assertIn("Export V3M", page)
         self.assertIn("millimetres", page)
+        self.assertIn('id="bar"', page)
 
         raw = write_ascii_stl(plate(4.0, 10.0))
         request = urllib.request.Request(
@@ -247,7 +261,10 @@ class AppFlowTests(unittest.TestCase):
             headers={"X-Filename": "plate.stl"},
             method="POST",
         )
-        opened = json.loads(urllib.request.urlopen(request).read().decode("utf-8"))
+        opened_events = _events(urllib.request.urlopen(request))
+        self.assertTrue(any(0 < event.get("progress", 0) < 1 for event in opened_events))
+        self.assertLess(opened_events[0]["progress"], opened_events[-1]["progress"])
+        opened = opened_events[-1]
         self.assertEqual(opened["nx"], 200)
         self.assertEqual(opened["ny"], 200)
         self.assertAlmostEqual(opened["relief_z_mm"], 4.0, places=3)
@@ -265,7 +282,7 @@ class AppFlowTests(unittest.TestCase):
                 "natural": False,
             }
         ).encode("utf-8")
-        preview = json.loads(
+        preview_events = _events(
             urllib.request.urlopen(
                 urllib.request.Request(
                     self._url("/api/preview"),
@@ -273,28 +290,40 @@ class AppFlowTests(unittest.TestCase):
                     headers={"Content-Type": "application/json"},
                     method="POST",
                 )
-            ).read()
+            )
         )
+        self.assertTrue(any(0 < event.get("progress", 0) < 1 for event in preview_events))
+        preview = preview_events[-1]
         self.assertEqual((preview["nx"], preview["ny"]), (12, 12))
         self.assertAlmostEqual(preview["width_mm"], 30.0)
         self.assertAlmostEqual(preview["height_mm"], 30.0)
         self.assertAlmostEqual(preview["relief_z_mm"], 5.0, places=3)
 
-        exported = urllib.request.urlopen(
-            urllib.request.Request(
-                self._url("/api/export"),
-                data=body,
-                headers={"Content-Type": "application/json"},
-                method="POST",
+        exported_events = _events(
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    self._url("/api/export"),
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
             )
         )
-        blob = exported.read()
-        self.assertIn("plate.v3m", exported.headers["Content-Disposition"])
+        self.assertTrue(any(0 < event.get("progress", 0) < 1 for event in exported_events))
+        steps = {event.get("step") for event in exported_events}
+        self.assertIn("Building relief", steps)
+        self.assertIn("Writing V3M", steps)
+        exported = exported_events[-1]
+        self.assertEqual(exported["filename"], "plate.v3m")
+        blob = base64.b64decode(exported["file_b64"])
         ole = olefile.OleFileIO(io.BytesIO(blob))
         try:
             nx, ny, width, height, depth, grid = parse_relief_stream(ole.openstream("ReliefData/Relief").read())
+            model = parse_model_relief(ole.openstream("ModelObjects/ObjectData").read())
         finally:
             ole.close()
+        self.assertEqual(model[0:2], (nx, ny))
+        self.assertTrue(np.allclose(model[5], grid, atol=1e-3))
         self.assertEqual((nx, ny), (12, 12))
         self.assertAlmostEqual(width, 30.0)
         self.assertAlmostEqual(height, 30.0)
@@ -303,6 +332,11 @@ class AppFlowTests(unittest.TestCase):
 
     def _url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"
+
+
+def _events(response) -> list:
+    body = response.read().decode("utf-8")
+    return [json.loads(line) for line in body.splitlines() if line.strip()]
 
 
 if __name__ == "__main__":

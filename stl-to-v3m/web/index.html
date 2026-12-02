@@ -145,6 +145,27 @@
     }
     .hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
     #status { min-height: 1.2em; margin: 10px 0 0; color: var(--accent); }
+    .progress-wrap { margin-top: 12px; }
+    .progress-wrap[hidden] { display: none; }
+    progress {
+      display: block;
+      width: 100%;
+      height: 10px;
+      border: 0;
+      border-radius: 99px;
+      overflow: hidden;
+      background: var(--line);
+      appearance: none;
+    }
+    progress::-webkit-progress-bar { background: var(--line); border-radius: 99px; }
+    progress::-webkit-progress-value { background: var(--accent); border-radius: 99px; }
+    progress::-moz-progress-bar { background: var(--accent); border-radius: 99px; }
+    .progress-label {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
     .footnote { margin: 18px 0 0; color: var(--muted); font-size: 12px; }
     @media (max-width: 860px) {
       .app { grid-template-columns: 1fr; }
@@ -169,6 +190,10 @@
         <input id="file" type="file" accept=".stl,model/stl">
       </div>
       <p id="filename">No file yet</p>
+      <div class="progress-wrap" id="progressWrap" hidden>
+        <progress id="bar" max="1" value="0" aria-label="Progress"></progress>
+        <p class="progress-label" id="progressLabel"></p>
+      </div>
 
       <fieldset>
         <label class="field-label" for="face">Face up</label>
@@ -218,7 +243,7 @@
 
       <button type="button" id="export" disabled>Export V3M</button>
       <p id="status" role="status"></p>
-      <p class="footnote">The file stores millimetres, with no inch conversion. Import into VCarve has not been verified.</p>
+      <p class="footnote">The file stores millimetres, with no inch conversion. VCarve import of this layout still needs a check in VCarve.</p>
     </form>
   </div>
   <script>
@@ -234,6 +259,9 @@
     const zero = document.getElementById("zero");
     const result = document.getElementById("result");
     const status = document.getElementById("status");
+    const progressWrap = document.getElementById("progressWrap");
+    const bar = document.getElementById("bar");
+    const progressLabel = document.getElementById("progressLabel");
     const meta = document.getElementById("meta");
     const empty = document.getElementById("empty");
     const canvas = document.getElementById("view");
@@ -304,18 +332,32 @@
     const view = setupView(canvas);
 
     async function openFile(file) {
-      status.textContent = "Reading STL…";
-      const bytes = await file.arrayBuffer();
-      const response = await fetch("/api/open", {
-        method: "POST",
+      const id = ++requestId;
+      status.textContent = "";
+      let shown = 0;
+      showProgress(0, "Reading STL");
+      const bytes = await readFile(file, (fraction) => {
+        if (id !== requestId) return;
+        shown = Math.max(shown, fraction * 0.15);
+        showProgress(shown, "Reading STL");
+      });
+      if (id !== requestId) return;
+      const result = await postStream("/api/open", {
         headers: { "X-Filename": file.name },
         body: bytes,
+        onProgress: (fraction, step) => {
+          if (id !== requestId) return;
+          shown = Math.max(shown, 0.15 + 0.85 * fraction);
+          showProgress(shown, step || "Reading STL");
+        },
       });
-      const data = await readJson(response);
-      if (!response.ok) {
-        status.textContent = data.error || "Could not read that STL.";
+      if (id !== requestId) return;
+      hideProgress();
+      if (!result.ok) {
+        status.textContent = result.data.error || "Could not read that STL.";
         return;
       }
+      const data = result.data;
       loaded = true;
       driver = "width";
       turn = 0;
@@ -339,19 +381,24 @@
 
     async function refresh(natural) {
       const id = ++requestId;
-      const response = await fetch("/api/preview", {
-        method: "POST",
+      status.textContent = "";
+      showProgress(0, "Building relief");
+      const result = await postStream("/api/preview", {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(settings(natural)),
+        onProgress: (fraction, step) => {
+          if (id !== requestId) return;
+          showProgress(fraction, step || "Building relief");
+        },
       });
-      const data = await readJson(response);
       if (id !== requestId) return;
-      if (!response.ok) {
-        status.textContent = data.error || "Could not build the relief.";
+      hideProgress();
+      if (!result.ok) {
+        status.textContent = result.data.error || "Could not build the relief.";
         return;
       }
-      status.textContent = data.warning || "";
-      apply(data, natural);
+      status.textContent = result.data.warning || "";
+      apply(result.data, natural);
     }
 
     function settings(natural) {
@@ -382,26 +429,120 @@
     }
 
     async function exportV3m() {
-      status.textContent = "Writing V3M…";
+      const id = ++requestId;
+      status.textContent = "";
       exportButton.disabled = true;
-      const response = await fetch("/api/export", {
-        method: "POST",
+      showProgress(0, "Writing V3M");
+      const result = await postStream("/api/export", {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(settings(false)),
+        onProgress: (fraction, step) => {
+          if (id !== requestId) return;
+          showProgress(fraction, step || "Writing V3M");
+        },
       });
+      if (id !== requestId) return;
+      hideProgress();
       exportButton.disabled = false;
-      if (!response.ok) {
-        const data = await readJson(response);
-        status.textContent = data.error || "Export failed.";
+      if (!result.ok) {
+        status.textContent = result.data.error || "Export failed.";
         return;
       }
-      const blob = await response.blob();
+      const blob = base64ToBlob(result.data.file_b64);
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
-      link.download = downloadName;
+      link.download = result.data.filename || downloadName;
       link.click();
       URL.revokeObjectURL(link.href);
-      status.textContent = `Saved ${downloadName}`;
+      status.textContent = `Saved ${result.data.filename || downloadName}`;
+    }
+
+    function showProgress(value, label) {
+      progressWrap.hidden = false;
+      const next = Math.max(0, Math.min(1, Number(value) || 0));
+      bar.value = next;
+      const percent = Math.round(next * 100);
+      progressLabel.textContent = `${label} ${percent}%`;
+    }
+
+    function hideProgress() {
+      progressWrap.hidden = true;
+      bar.value = 0;
+      progressLabel.textContent = "";
+    }
+
+    async function readFile(file, onProgress) {
+      if (!file.stream) {
+        onProgress(1);
+        return file.arrayBuffer();
+      }
+      const reader = file.stream().getReader();
+      const chunks = [];
+      let received = 0;
+      const total = file.size || 1;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        received += value.length;
+        onProgress(received / total);
+      }
+      const bytes = new Uint8Array(received);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.length;
+      }
+      return bytes;
+    }
+
+    function postStream(url, { body, headers, onProgress }) {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url);
+        Object.entries(headers || {}).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+        let cursor = 0;
+        let finalEvent = null;
+        const take = () => {
+          const text = xhr.responseText || "";
+          const fresh = text.slice(cursor);
+          const lines = fresh.split("\n");
+          cursor = text.length - lines[lines.length - 1].length;
+          for (let i = 0; i < lines.length - 1; i++) {
+            const line = lines[i].trim();
+            if (!line) continue;
+            let event;
+            try { event = JSON.parse(line); }
+            catch { continue; }
+            if (typeof event.progress === "number") onProgress(event.progress, event.step || "");
+            if (event.error || event.heights_b64 || event.file_b64) finalEvent = event;
+          }
+        };
+        xhr.onprogress = take;
+        xhr.onload = () => {
+          take();
+          if (xhr.status >= 400 && !finalEvent) {
+            let data = {};
+            try { data = JSON.parse(xhr.responseText); } catch { data = {}; }
+            resolve({ ok: false, data });
+            return;
+          }
+          if (!finalEvent || finalEvent.error) {
+            resolve({ ok: false, data: finalEvent || {} });
+            return;
+          }
+          resolve({ ok: true, data: finalEvent });
+        };
+        xhr.onerror = () => resolve({ ok: false, data: { error: "The request did not finish." } });
+        xhr.send(body);
+      });
+    }
+
+    function base64ToBlob(b64) {
+      const binary = atob(b64 || "");
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      return new Blob([bytes], { type: "application/octet-stream" });
     }
 
     function formatMm(value) {

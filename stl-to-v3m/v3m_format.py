@@ -1,54 +1,73 @@
 """Write a Vectric V3M relief as an OLE compound file.
 
-What is known from public sources
----------------------------------
-Filext's survey of real ``.v3m`` files, and the TrID signature, say that about
-95% of them are Microsoft compound files (MS-CFB): the first eight bytes are
-``D0 CF 11 E0 A1 B1 1A E1``, and the file contains sections named ReliefData,
-VectorData, VersionData and PreviewData. Vectric's own help says a V3M imported
-into Aspire or VCarve becomes one component, at the size stored in the file.
+What a real file does
+----------------------
+Filext's survey of ``.v3m`` files says about 95% are Microsoft compound files
+(MS-CFB). They start with ``D0 CF 11 E0 A1 B1 1A E1`` and contain sections
+named ReliefData, VectorData, VersionData and PreviewData. The clipart browser
+shows the file from that container plus ``PreviewData/Preview3D_PNG``. It does
+not need a height grid to list the file.
 
-The same public reverse-engineering notes (PowerWhittle ``re/SPEC.md``, from
-Aspire trial ``.crv3d`` jobs, which are the same kind of compound file) describe
-sibling streams this writer reuses by name:
+A public Aspire job (Vectric's "Sweet Dreams" project, a ``.crv3d``, the same
+kind of container) stores each component's heights in ``ModelObjects/ObjectData``,
+in an object whose name is the ASCII string ``rlfModelRelief``. There is no
+stream called ``Relief``. The bytes after that name in Vectric's own file are
+a proprietary block: a short header whose type field is 5, then the four bytes
+``38 96 fc 8a``, then a payload whose bytes are uniformly spread across all
+256 values. zlib, zstd, brotli and lz4 do not decode it, and two payloads
+XORed together stay uniform, so it is not a repeating mask. PowerWhittle's
+public notes call ``.v3m`` / ``.3dclip`` height data encrypted. This writer
+does not invent a cipher and does not copy that block.
 
-* ``VersionData/Version``
-* ``VectorData/MaterialSize`` — observed layout ``u32 8``, two zero bytes, then
-  six little-endian float64 bounds: x min, y min, z min, x max, y max, z max
-* ``PreviewData/Preview3D_PNG``
+An earlier writer put a plain float grid in ``ReliefData/Relief`` only. VCarve
+listed the file and drew the preview image, then imported a component with no
+heights, because it never read that stream.
 
-Those notes also say the ``.v3m`` byte layout itself is still an open question,
-and that commercial ``.v3m`` / ``.3dclip`` height payloads they inspected were
-high-entropy (compressed or encrypted). Nothing published confirms that VCarve
-will accept the plain height grid below. This writer does not encrypt it.
+What this writer stores
+------------------------
+Heights are millimetres. There is no division by 25.4. The same grid is written
+three times so a reader can find it under the name it already uses:
 
-Assumed relief stream (``ReliefData/Relief``)
-----------------------------------------------
-Little-endian, units millimetres. There is no inch conversion.
+* ``ModelObjects/ObjectData`` and ``ReliefData/rlfModelRelief`` — the object
+  below. Both streams are the same bytes.
+* ``ReliefData/Relief`` — the plain header plus float32 grid, kept so the grid
+  can be read back without the object wrapper.
+
+``rlfModelRelief`` object, little-endian, after a 14-byte lead-in copied from
+the public job (``04 00 00 00 01 01 00 00 00 01 00 00 00 00``) and a ``uint32``
+length plus the ASCII name ``rlfModelRelief``:
 
 ======  ===========  =====================================================
 Offset  Type         Meaning
 ======  ===========  =====================================================
-0       uint32       version, always 1
-4       uint32       cell count in X (columns)
-8       uint32       cell count in Y (rows)
-12      float64      width, X size in mm
-20      float64      height, Y size in mm
-28      float64      depth, tallest cell in mm
-36      float32 × N  heights, row-major, ``index = y * nx + x``
+0       uint32       0
+4       uint32       grid size in bytes, ``nx * ny * 4``
+8       uint32       0, uncompressed float32 (Vectric's own files use 5)
+12      uint32       cell count in X
+16      uint32       cell count in Y
+20      float64      width, X size in mm
+28      float64      height, Y size in mm
+36      float64      depth, tallest cell in mm
+44      float32 × N  heights, row-major, ``index = y * nx + x``
+44+4N   uint8 × N    255 for every cell (opaque)
 ======  ===========  =====================================================
 
 Row 0 is the minimum Y edge and column 0 is the minimum X edge. A cell is the
 maximum mesh Z above the zero plane, in millimetres. A cell the mesh does not
-cover is 0, the base. ``N = nx * ny``.
+cover is 0. Every cell is marked opaque: a Vectric relief with no opaque pixels
+draws nothing.
 
-``VersionData/Version`` is ``uint32 1`` (record version) then ``uint32 1``
-(units code: 1 means millimetres).
+``VectorData/MaterialSize`` is the prefix from the public job: ``uint32 8``,
+bytes ``00 01``, then six float64 bounds. Z runs from ``-depth`` up to 0, which
+is the modelling plane in that job (top of the stock at 0). X and Y run from 0
+to the relief size. The numbers are millimetres; the public sample stored
+inches only because that job was set up in inches. There is no units flag.
 
-``MaterialSize`` uses the observed CRV3D prefix and stores the relief from
-``(0, 0, 0)`` to ``(width, height, depth)`` millimetres, base at Z = 0.
-Aspire *jobs* have been seen with Z max at 0 and Z min at minus the thickness.
-A component file may not use that convention; see the README.
+``VersionData/Version`` is ``uint32 1`` then ``uint32 1`` (millimetres). It is
+not Vectric's license record.
+
+``PreviewData/Preview3D_PNG`` is a greyscale PNG of this grid, white at the
+tallest cell, longest side at most 256. That is the clipart thumbnail.
 """
 
 from __future__ import annotations
@@ -61,7 +80,14 @@ import numpy as np
 RELIEF_VERSION = 1
 UNITS_MILLIMETRES = 1
 RELIEF_HEADER = struct.Struct("<III3d")
+# u32 0, nbytes, codec 0, nx, ny, then three float64 sizes.
+OBJECT_HEADER = struct.Struct("<5I3d")
+RELIEF_NAME = b"rlfModelRelief"
+# Bytes immediately before the name in the public Aspire job.
+OBJECT_LEAD = bytes.fromhex("0400000001010000000100000000")
 assert RELIEF_HEADER.size == 36
+assert OBJECT_HEADER.size == 44
+assert len(OBJECT_LEAD) == 14
 assert struct.calcsize("<64sHBBIII16sIQQIII") == 128
 assert struct.calcsize("<8s16sHHHHHHLLLLLLLLLL") + 109 * 4 == 512
 
@@ -75,42 +101,59 @@ _SECTOR = 512
 _MINI = 64
 
 
-def write_v3m(relief_heights: np.ndarray, width_mm: float, height_mm: float, depth_mm: float) -> bytes:
-    """Pack a height grid into a V3M compound file. Sizes are millimetres."""
+def write_v3m(
+    relief_heights: np.ndarray,
+    width_mm: float,
+    height_mm: float,
+    depth_mm: float,
+    progress=None,
+) -> bytes:
+    """Pack a height grid into a V3M compound file. Sizes are millimetres.
+
+    ``progress(fraction)`` is called with values from 0 to 1 while the file is
+    packed, including while the preview image is built.
+    """
     heights = np.ascontiguousarray(relief_heights, dtype="<f4")
     if heights.ndim != 2 or heights.size == 0:
         raise ValueError("The relief grid is empty.")
     ny, nx = heights.shape
     if not np.isfinite(heights).all():
         raise ValueError("The relief grid has a non-finite height.")
-    header = RELIEF_HEADER.pack(RELIEF_VERSION, nx, ny, float(width_mm), float(height_mm), float(depth_mm))
-    relief = header + heights.tobytes()
-    material = struct.pack(
-        "<IBB6d",
-        8,
-        0,
-        0,
-        0.0,
-        0.0,
-        0.0,
-        float(width_mm),
-        float(height_mm),
-        float(depth_mm),
-    )
+    _tick(progress, 0.0)
+    width, height, depth = float(width_mm), float(height_mm), float(depth_mm)
+    relief = RELIEF_HEADER.pack(RELIEF_VERSION, nx, ny, width, height, depth) + heights.tobytes()
+    model = _model_object(heights, width, height, depth)
+    # Top of the stock at Z = 0, thickness running downward, as in the public job.
+    material = struct.pack("<IBB6d", 8, 0, 1, 0.0, 0.0, -depth, width, height, 0.0)
     version = struct.pack("<II", RELIEF_VERSION, UNITS_MILLIMETRES)
-    preview = _preview_png(heights)
-    return _compound_file(
+    _tick(progress, 0.15)
+    preview = _preview_png(heights, progress)
+    _tick(progress, 0.85)
+    blob = _compound_file(
         {
             "Relief": relief,
+            "rlfModelRelief": model,
             "MaterialSize": material,
             "Version": version,
             "Preview3D_PNG": preview,
-        }
+            "ObjectData": model,
+        },
+        progress,
     )
+    _tick(progress, 1.0)
+    return blob
+
+
+def _model_object(heights: np.ndarray, width: float, height: float, depth: float) -> bytes:
+    ny, nx = heights.shape
+    grid = heights.tobytes()
+    header = OBJECT_HEADER.pack(0, len(grid), 0, nx, ny, width, height, depth)
+    mask = bytes([255]) * (nx * ny)
+    return OBJECT_LEAD + struct.pack("<I", len(RELIEF_NAME)) + RELIEF_NAME + header + grid + mask
 
 
 def parse_relief_stream(data: bytes) -> tuple[int, int, float, float, float, np.ndarray]:
-    """Read the assumed relief stream. Returns nx, ny, width, height, depth, grid."""
+    """Read ``ReliefData/Relief``. Returns nx, ny, width, height, depth, grid."""
     if len(data) < RELIEF_HEADER.size:
         raise ValueError("Relief stream is shorter than its header.")
     version, nx, ny, width, height, depth = RELIEF_HEADER.unpack_from(data, 0)
@@ -124,11 +167,44 @@ def parse_relief_stream(data: bytes) -> tuple[int, int, float, float, float, np.
     return nx, ny, width, height, depth, grid.reshape(ny, nx).copy()
 
 
-def _preview_png(heights: np.ndarray) -> bytes:
-    """A small greyscale PNG so the preview section is a real image."""
+def parse_model_relief(data: bytes) -> tuple[int, int, float, float, float, np.ndarray]:
+    """Read an ``rlfModelRelief`` object. Returns nx, ny, width, height, depth, grid."""
+    at = data.find(RELIEF_NAME)
+    if at < 0 or at < 4:
+        raise ValueError("No rlfModelRelief object.")
+    name_len = struct.unpack_from("<I", data, at - 4)[0]
+    if name_len != len(RELIEF_NAME):
+        raise ValueError("rlfModelRelief name length does not match.")
+    start = at + len(RELIEF_NAME)
+    if len(data) < start + OBJECT_HEADER.size:
+        raise ValueError("rlfModelRelief object is shorter than its header.")
+    _zero, nbytes, codec, nx, ny, width, height, depth = OBJECT_HEADER.unpack_from(data, start)
+    if codec != 0:
+        raise ValueError(f"Unsupported relief codec {codec}.")
+    count = nx * ny
+    if nbytes != count * 4:
+        raise ValueError("rlfModelRelief grid size does not match its dimensions.")
+    grid_at = start + OBJECT_HEADER.size
+    need = grid_at + count * 4 + count
+    if len(data) < need:
+        raise ValueError("rlfModelRelief object is shorter than its grid.")
+    grid = np.frombuffer(data, dtype="<f4", count=count, offset=grid_at)
+    mask = data[grid_at + count * 4 : grid_at + count * 5]
+    if mask != bytes([255]) * count:
+        raise ValueError("rlfModelRelief has a pixel that is not opaque.")
+    return nx, ny, width, height, depth, grid.reshape(ny, nx).copy()
+
+
+def _tick(progress, fraction: float) -> None:
+    if progress is not None:
+        progress(float(fraction))
+
+
+def _preview_png(heights: np.ndarray, progress=None) -> bytes:
+    """Greyscale PNG of the grid. White is the tallest cell. Longest side ≤ 256."""
     ny, nx = heights.shape
     longest = max(nx, ny, 1)
-    scale = min(1.0, 64 / longest)
+    scale = min(1.0, 256 / longest)
     tw, th = max(1, int(round(nx * scale))), max(1, int(round(ny * scale)))
     if tw == nx and th == ny:
         sample = heights
@@ -141,10 +217,10 @@ def _preview_png(heights: np.ndarray) -> bytes:
         gray = np.zeros((th, tw), dtype=np.uint8)
     else:
         gray = np.clip(np.round(sample / peak * 255.0), 0, 255).astype(np.uint8)
-    return _png_gray(gray)
+    return _png_gray(gray, progress)
 
 
-def _png_gray(pixels: np.ndarray) -> bytes:
+def _png_gray(pixels: np.ndarray, progress=None) -> bytes:
     height, width = pixels.shape
 
     def chunk(tag: bytes, payload: bytes) -> bytes:
@@ -152,7 +228,12 @@ def _png_gray(pixels: np.ndarray) -> bytes:
         return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
 
     ihdr = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
-    raw = b"".join(b"\x00" + pixels[y].tobytes() for y in range(height))
+    rows = []
+    for y in range(height):
+        rows.append(b"\x00" + pixels[y].tobytes())
+        if progress is not None and (y == height - 1 or y % 16 == 0):
+            progress(0.15 + 0.65 * (y + 1) / height)
+    raw = b"".join(rows)
     return (
         b"\x89PNG\r\n\x1a\n"
         + chunk(b"IHDR", ihdr)
@@ -161,8 +242,8 @@ def _png_gray(pixels: np.ndarray) -> bytes:
     )
 
 
-def _compound_file(streams: dict[str, bytes]) -> bytes:
-    """MS-CFB with the four V3M sections. Small streams sit in the mini stream."""
+def _compound_file(streams: dict[str, bytes], progress=None) -> bytes:
+    """MS-CFB with the V3M sections. Small streams sit in the mini stream."""
     small: dict[str, bytes] = {}
     big: dict[str, bytes] = {}
     for name, payload in streams.items():
@@ -185,7 +266,8 @@ def _compound_file(streams: dict[str, bytes]) -> bytes:
     mini_data = sectors_of(mini_blob) if mini_sectors else []
     big_data = {name: sectors_of(payload) for name, payload in big.items()}
     n_minifat = (len(mini_sectors) + 127) // 128 if mini_sectors else 0
-    n_dir = 3  # 9 directory entries, padded to a whole number of sectors
+    # 12 directory entries: root, five storages, six streams.
+    n_dir = (12 * 128 + _SECTOR - 1) // _SECTOR
     rest = n_minifat + n_dir + len(mini_data) + sum(len(parts) for parts in big_data.values())
     n_fat = 1
     while (n_fat + rest + 127) // 128 > n_fat:
@@ -246,19 +328,29 @@ def _compound_file(streams: dict[str, bytes]) -> bytes:
         raise RuntimeError("Directory is not a whole number of sectors.")
 
     parts = [b"\x00" * _SECTOR for _ in range(n_sectors)]
+    written = 0
+    total = max(1, n_sectors)
+
+    def place(sector: int, payload: bytes) -> None:
+        nonlocal written
+        parts[sector] = payload
+        written += 1
+        if progress is not None and (written == total or written % 8 == 0):
+            progress(0.85 + 0.14 * written / total)
+
     for index, sector in enumerate(fat_ids):
         chunk = fat[index * 128 : (index + 1) * 128]
-        parts[sector] = struct.pack("<128I", *chunk)
+        place(sector, struct.pack("<128I", *chunk))
     for index, sector in enumerate(minifat_ids):
         chunk = mini_fat[index * 128 : (index + 1) * 128]
-        parts[sector] = struct.pack("<128I", *chunk)
+        place(sector, struct.pack("<128I", *chunk))
     for index, sector in enumerate(dir_ids):
-        parts[sector] = directory[index * _SECTOR : (index + 1) * _SECTOR]
+        place(sector, directory[index * _SECTOR : (index + 1) * _SECTOR])
     for index, sector in enumerate(mini_ids):
-        parts[sector] = mini_data[index]
+        place(sector, mini_data[index])
     for name, chain in big_ids.items():
         for index, sector in enumerate(chain):
-            parts[sector] = big_data[name][index]
+            place(sector, big_data[name][index])
 
     header = _header(
         n_fat=n_fat,
@@ -314,15 +406,14 @@ def _directory(
     mini_ids: list[int],
     mini_stream_size: int,
 ) -> bytes:
-    """Four storages in shortlex order, each with one stream.
+    """Storages in MS-CFB order: UTF-16 length first, then uppercase code unit.
 
-    MS-CFB orders sibling names by UTF-16 length first, then by uppercase
-    code unit. With the terminating null included in that length:
+    Lengths include the terminating null. Every node is black. The clipart
+    browser already opened an all-black tree, so the same colouring is kept.
 
-    ReliefData (10) < VectorData (10) < PreviewData (11) < VersionData (11)
-
-    VectorData is the root of that tree. Every node is black, which MS-CFB
-    allows.
+    Root children, in order: ReliefData (10), VectorData (10), PreviewData (11),
+    VersionData (11), ModelObjects (12). PreviewData is the sibling root.
+    ReliefData's streams: Relief (6) then rlfModelRelief (14).
     """
     black = 1
 
@@ -333,24 +424,30 @@ def _directory(
         return big_ids[name][0], len(payload)
 
     relief_at, relief_size = locate("Relief")
+    object_at, object_size = locate("rlfModelRelief")
     material_at, material_size = locate("MaterialSize")
     preview_at, preview_size = locate("Preview3D_PNG")
     version_at, version_size = locate("Version")
+    data_at, data_size = locate("ObjectData")
     root_start = mini_ids[0] if mini_ids else _ENDOFCHAIN
     root_size = mini_stream_size
 
     # Sid: 0 root, 1 ReliefData, 2 VectorData, 3 PreviewData, 4 VersionData,
-    # 5 Relief, 6 MaterialSize, 7 Preview3D_PNG, 8 Version.
+    # 5 ModelObjects, 6 Relief, 7 rlfModelRelief, 8 MaterialSize,
+    # 9 Preview3D_PNG, 10 Version, 11 ObjectData.
     entries = [
-        _entry("Root Entry", 5, black, _NOSTREAM, _NOSTREAM, 2, root_start, root_size),
-        _entry("ReliefData", 1, black, _NOSTREAM, _NOSTREAM, 5, 0, 0),
-        _entry("VectorData", 1, black, 1, 4, 6, 0, 0),
-        _entry("PreviewData", 1, black, _NOSTREAM, _NOSTREAM, 7, 0, 0),
-        _entry("VersionData", 1, black, 3, _NOSTREAM, 8, 0, 0),
-        _entry("Relief", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, relief_at, relief_size),
+        _entry("Root Entry", 5, black, _NOSTREAM, _NOSTREAM, 3, root_start, root_size),
+        _entry("ReliefData", 1, black, _NOSTREAM, _NOSTREAM, 6, 0, 0),
+        _entry("VectorData", 1, black, 1, _NOSTREAM, 8, 0, 0),
+        _entry("PreviewData", 1, black, 2, 4, 9, 0, 0),
+        _entry("VersionData", 1, black, _NOSTREAM, 5, 10, 0, 0),
+        _entry("ModelObjects", 1, black, _NOSTREAM, _NOSTREAM, 11, 0, 0),
+        _entry("Relief", 2, black, _NOSTREAM, 7, _NOSTREAM, relief_at, relief_size),
+        _entry("rlfModelRelief", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, object_at, object_size),
         _entry("MaterialSize", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, material_at, material_size),
         _entry("Preview3D_PNG", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, preview_at, preview_size),
         _entry("Version", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, version_at, version_size),
+        _entry("ObjectData", 2, black, _NOSTREAM, _NOSTREAM, _NOSTREAM, data_at, data_size),
     ]
     raw = b"".join(entries)
     return raw + bytes((-len(raw)) % _SECTOR)

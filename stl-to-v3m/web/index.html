@@ -1,0 +1,653 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STL to V3M</title>
+  <style>
+    :root {
+      --paper: #f6f3ec;
+      --sheet: #fffdf8;
+      --ink: #241f1a;
+      --muted: #6f675e;
+      --line: #e2d9cc;
+      --accent: #8d4318;
+      --accent-ink: #fff8f3;
+      --well: #1c1916;
+      --well-ink: #d9d0c3;
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      color: var(--ink);
+      background: var(--paper);
+      font: 15px/1.4 "Segoe UI", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    }
+    button, input, select { font: inherit; color: inherit; }
+    .app {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 320px;
+      height: 100%;
+    }
+    .stage {
+      position: relative;
+      background: var(--well);
+      min-height: 0;
+    }
+    canvas { display: block; width: 100%; height: 100%; }
+    .stage-note, .orbit-hint {
+      position: absolute;
+      left: 16px;
+      color: var(--well-ink);
+      pointer-events: none;
+    }
+    .orbit-hint { bottom: 14px; margin: 0; font-size: 13px; }
+    .stage-note {
+      top: 50%;
+      left: 0;
+      right: 0;
+      transform: translateY(-50%);
+      margin: 0;
+      font-size: 18px;
+      text-align: center;
+    }
+    .stage-meta {
+      position: absolute;
+      top: 14px;
+      left: 16px;
+      margin: 0;
+      color: var(--well-ink);
+      font-size: 13px;
+      font-variant-numeric: tabular-nums;
+    }
+    .panel {
+      background: var(--sheet);
+      border-left: 1px solid var(--line);
+      padding: 22px 20px 28px;
+      overflow: auto;
+    }
+    h1 { font-size: 22px; font-weight: 650; margin: 0 0 4px; letter-spacing: -0.02em; }
+    .lede { margin: 0 0 18px; color: var(--muted); }
+    .file-row { display: flex; gap: 10px; align-items: center; }
+    #file {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      border: 0;
+    }
+    #open, #export {
+      background: var(--accent);
+      color: var(--accent-ink);
+      border: 0;
+      border-radius: 8px;
+      padding: 8px 14px;
+      cursor: pointer;
+    }
+    #open:hover, #export:hover { filter: brightness(1.08); }
+    #export { width: 100%; margin-top: 8px; padding: 11px 14px; }
+    #export:disabled, #open:disabled { opacity: 0.45; cursor: default; filter: none; }
+    #filename { margin: 8px 0 0; color: var(--muted); word-break: break-all; }
+    fieldset {
+      border: 0;
+      margin: 14px 0 0;
+      padding: 0;
+      min-inline-size: 0;
+    }
+    legend, .field-label {
+      display: block;
+      margin: 0 0 6px;
+      padding: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    select, input[type="number"] {
+      width: 100%;
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    input:focus, select:focus, button:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+    .turns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+    .turns button {
+      background: var(--paper);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 0;
+      cursor: pointer;
+    }
+    .turns button[aria-pressed="true"] {
+      background: var(--ink);
+      color: var(--sheet);
+      border-color: var(--ink);
+    }
+    .lock {
+      margin: 8px 0;
+      color: var(--muted);
+      font-size: 12px;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .result {
+      margin: 16px 0 0;
+      font-size: 18px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.02em;
+    }
+    .hint { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+    #status { min-height: 1.2em; margin: 10px 0 0; color: var(--accent); }
+    .footnote { margin: 18px 0 0; color: var(--muted); font-size: 12px; }
+    @media (max-width: 860px) {
+      .app { grid-template-columns: 1fr; }
+      .stage { height: 62vh; }
+      .panel { border-left: 0; border-top: 1px solid var(--line); }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <section class="stage">
+      <canvas id="view"></canvas>
+      <p class="stage-meta" id="meta"></p>
+      <p class="stage-note" id="empty">Open an STL to see the relief.</p>
+      <p class="orbit-hint">Drag to orbit · scroll to zoom</p>
+    </section>
+    <form class="panel" id="controls">
+      <h1>STL to V3M</h1>
+      <p class="lede">A height field for VCarve, in millimetres.</p>
+      <div class="file-row">
+        <button type="button" id="open">Open STL</button>
+        <input id="file" type="file" accept=".stl,model/stl">
+      </div>
+      <p id="filename">No file yet</p>
+
+      <fieldset>
+        <label class="field-label" for="face">Face up</label>
+        <select id="face">
+          <option value="+Z">+Z</option>
+          <option value="-Z">−Z</option>
+          <option value="+Y">+Y</option>
+          <option value="-Y">−Y</option>
+          <option value="+X">+X</option>
+          <option value="-X">−X</option>
+        </select>
+      </fieldset>
+
+      <fieldset>
+        <legend>Quarter turn about Z</legend>
+        <div class="turns" id="turns">
+          <button type="button" data-turn="0" aria-pressed="true">0°</button>
+          <button type="button" data-turn="90" aria-pressed="false">90°</button>
+          <button type="button" data-turn="180" aria-pressed="false">180°</button>
+          <button type="button" data-turn="270" aria-pressed="false">270°</button>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <label class="field-label" for="width">Width X (mm)</label>
+        <input id="width" type="number" min="0.01" step="0.1" disabled>
+        <p class="lock">Proportions linked</p>
+        <label class="field-label" for="height">Height Y (mm)</label>
+        <input id="height" type="number" min="0.01" step="0.1" disabled>
+        <label class="field-label" for="depth">Depth Z (mm)</label>
+        <input id="depth" type="number" min="0" step="0.1" disabled>
+        <p class="hint">Width and height scale together. Depth scales on its own.</p>
+        <p class="result" id="result">X — mm · Y — mm · Z — mm</p>
+      </fieldset>
+
+      <fieldset>
+        <label class="field-label" for="resolution">Resolution, longest side</label>
+        <input id="resolution" type="number" min="16" max="400" step="1" value="200" disabled>
+        <p class="hint">Cells across the long side. 200 is the start, 400 is the cap.</p>
+      </fieldset>
+
+      <fieldset>
+        <label class="field-label" for="zero">Zero plane (mm above the lowest point)</label>
+        <input id="zero" type="number" min="0" step="0.1" value="0" disabled>
+        <p class="hint">Material below this is dropped. 0 keeps the full height.</p>
+      </fieldset>
+
+      <button type="button" id="export" disabled>Export V3M</button>
+      <p id="status" role="status"></p>
+      <p class="footnote">The file stores millimetres, with no inch conversion. Import into VCarve has not been verified.</p>
+    </form>
+  </div>
+  <script>
+    const fileInput = document.getElementById("file");
+    const openButton = document.getElementById("open");
+    const exportButton = document.getElementById("export");
+    const filename = document.getElementById("filename");
+    const face = document.getElementById("face");
+    const width = document.getElementById("width");
+    const height = document.getElementById("height");
+    const depth = document.getElementById("depth");
+    const resolution = document.getElementById("resolution");
+    const zero = document.getElementById("zero");
+    const result = document.getElementById("result");
+    const status = document.getElementById("status");
+    const meta = document.getElementById("meta");
+    const empty = document.getElementById("empty");
+    const canvas = document.getElementById("view");
+    const numberFields = [width, height, depth, resolution, zero];
+
+    let driver = "width";
+    let turn = 0;
+    let loaded = false;
+    let requestId = 0;
+    let timer = 0;
+    let downloadName = "relief.v3m";
+
+    openButton.addEventListener("click", () => fileInput.click());
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files[0]) openFile(fileInput.files[0]);
+    });
+    canvas.addEventListener("dragover", (event) => event.preventDefault());
+    canvas.addEventListener("drop", (event) => {
+      event.preventDefault();
+      const dropped = event.dataTransfer.files[0];
+      if (dropped) openFile(dropped);
+    });
+
+    face.addEventListener("change", () => schedule(true));
+    document.getElementById("turns").addEventListener("click", (event) => {
+      const button = event.target.closest("button");
+      if (!button || !loaded) return;
+      turn = Number(button.dataset.turn);
+      for (const item of document.querySelectorAll("#turns button")) {
+        item.setAttribute("aria-pressed", item === button ? "true" : "false");
+      }
+      schedule(true);
+    });
+    width.addEventListener("input", () => { driver = "width"; schedule(false); });
+    height.addEventListener("input", () => { driver = "height"; schedule(false); });
+    depth.addEventListener("input", () => schedule(false));
+    resolution.addEventListener("input", () => schedule(false));
+    zero.addEventListener("input", () => schedule(false));
+    exportButton.addEventListener("click", exportV3m);
+
+    const VERT = `#version 300 es
+      in vec3 aPos;
+      in vec3 aNor;
+      uniform mat4 uMvp;
+      out vec3 vNor;
+      out float vH;
+      void main() {
+        gl_Position = uMvp * vec4(aPos, 1.0);
+        vNor = aNor;
+        vH = aPos.z;
+      }`;
+    const FRAG = `#version 300 es
+      precision mediump float;
+      in vec3 vNor;
+      in float vH;
+      uniform float uMaxH;
+      out vec4 color;
+      void main() {
+        vec3 light = normalize(vec3(-0.35, 0.45, 0.82));
+        float shade = clamp(dot(normalize(vNor), light), 0.0, 1.0);
+        float t = clamp(vH / uMaxH, 0.0, 1.0);
+        vec3 low = vec3(0.30, 0.17, 0.09);
+        vec3 high = vec3(0.95, 0.80, 0.55);
+        vec3 wood = mix(low, high, t);
+        color = vec4(wood * (0.32 + 0.68 * shade), 1.0);
+      }`;
+
+    const view = setupView(canvas);
+
+    async function openFile(file) {
+      status.textContent = "Reading STL…";
+      const bytes = await file.arrayBuffer();
+      const response = await fetch("/api/open", {
+        method: "POST",
+        headers: { "X-Filename": file.name },
+        body: bytes,
+      });
+      const data = await readJson(response);
+      if (!response.ok) {
+        status.textContent = data.error || "Could not read that STL.";
+        return;
+      }
+      loaded = true;
+      driver = "width";
+      turn = 0;
+      face.value = "+Z";
+      for (const item of document.querySelectorAll("#turns button")) {
+        item.setAttribute("aria-pressed", item.dataset.turn === "0" ? "true" : "false");
+      }
+      numberFields.forEach((field) => { field.disabled = false; });
+      filename.textContent = data.name;
+      downloadName = data.name.replace(/\.stl$/i, "") + ".v3m";
+      exportButton.disabled = false;
+      status.textContent = data.warning || "";
+      apply(data, true);
+    }
+
+    function schedule(natural) {
+      if (!loaded) return;
+      clearTimeout(timer);
+      timer = setTimeout(() => refresh(natural), 140);
+    }
+
+    async function refresh(natural) {
+      const id = ++requestId;
+      const response = await fetch("/api/preview", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings(natural)),
+      });
+      const data = await readJson(response);
+      if (id !== requestId) return;
+      if (!response.ok) {
+        status.textContent = data.error || "Could not build the relief.";
+        return;
+      }
+      status.textContent = data.warning || "";
+      apply(data, natural);
+    }
+
+    function settings(natural) {
+      return {
+        face: face.value,
+        turn,
+        width_mm: Number(width.value),
+        height_mm: Number(height.value),
+        depth_mm: Number(depth.value),
+        driver,
+        resolution: Number(resolution.value),
+        zero_mm: Number(zero.value),
+        natural,
+      };
+    }
+
+    function apply(data, resetNumbers) {
+      if (resetNumbers || driver !== "width") width.value = formatMm(data.width_mm);
+      if (resetNumbers || driver !== "height") height.value = formatMm(data.height_mm);
+      if (resetNumbers) {
+        depth.value = formatMm(data.depth_mm);
+        zero.value = formatMm(data.zero_mm);
+      }
+      result.textContent = `X ${formatMm(data.width_mm)} mm · Y ${formatMm(data.height_mm)} mm · Z ${formatMm(data.relief_z_mm)} mm`;
+      meta.textContent = `Grid ${data.nx} × ${data.ny} · ${data.triangles.toLocaleString()} triangles`;
+      empty.hidden = true;
+      view.show(decode(data.heights_b64, data.nx, data.ny), data.nx, data.ny, data.width_mm, data.height_mm);
+    }
+
+    async function exportV3m() {
+      status.textContent = "Writing V3M…";
+      exportButton.disabled = true;
+      const response = await fetch("/api/export", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(settings(false)),
+      });
+      exportButton.disabled = false;
+      if (!response.ok) {
+        const data = await readJson(response);
+        status.textContent = data.error || "Export failed.";
+        return;
+      }
+      const blob = await response.blob();
+      const link = document.createElement("a");
+      link.href = URL.createObjectURL(blob);
+      link.download = downloadName;
+      link.click();
+      URL.revokeObjectURL(link.href);
+      status.textContent = `Saved ${downloadName}`;
+    }
+
+    function formatMm(value) {
+      const number = Number(value);
+      if (!Number.isFinite(number)) return "—";
+      return number.toFixed(3).replace(/\.?0+$/, "");
+    }
+
+    async function readJson(response) {
+      try { return await response.json(); }
+      catch { return {}; }
+    }
+
+    function decode(b64, nx, ny) {
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const heights = new Float32Array(bytes.buffer);
+      if (heights.length !== nx * ny) throw new Error("The height grid does not match its size.");
+      return heights;
+    }
+
+    function setupView(canvas) {
+      const gl = canvas.getContext("webgl2", { antialias: true, depth: true });
+      if (!gl) {
+        empty.textContent = "This browser has no WebGL2, so the relief cannot be drawn.";
+        return { show() {} };
+      }
+      const program = createProgram(gl, VERT, FRAG);
+      const positionLoc = gl.getAttribLocation(program, "aPos");
+      const normalLoc = gl.getAttribLocation(program, "aNor");
+      const mvpLoc = gl.getUniformLocation(program, "uMvp");
+      const maxLoc = gl.getUniformLocation(program, "uMaxH");
+      const positionBuf = gl.createBuffer();
+      const normalBuf = gl.createBuffer();
+      const indexBuf = gl.createBuffer();
+      let indexCount = 0;
+      let indexType = gl.UNSIGNED_INT;
+      let meshSpan = 1;
+      let sizeX = 1;
+      let sizeY = 1;
+      let maxH = 1;
+      let azimuth = -0.7;
+      let elevation = 0.62;
+      let distance = 3.05;
+      let dragging = false;
+      let lastX = 0;
+      let lastY = 0;
+
+      gl.enable(gl.DEPTH_TEST);
+      gl.clearColor(0.110, 0.098, 0.086, 1);
+
+      canvas.addEventListener("pointerdown", (event) => {
+        dragging = true;
+        lastX = event.clientX;
+        lastY = event.clientY;
+        canvas.setPointerCapture(event.pointerId);
+      });
+      canvas.addEventListener("pointerup", () => { dragging = false; });
+      canvas.addEventListener("pointermove", (event) => {
+        if (!dragging) return;
+        azimuth += (event.clientX - lastX) * 0.008;
+        elevation = Math.max(0.08, Math.min(1.35, elevation + (event.clientY - lastY) * 0.008));
+        lastX = event.clientX;
+        lastY = event.clientY;
+      });
+      canvas.addEventListener("wheel", (event) => {
+        event.preventDefault();
+        distance = Math.max(1.15, Math.min(8, distance * Math.exp(event.deltaY * 0.001)));
+      }, { passive: false });
+      window.addEventListener("resize", resize);
+      resize();
+      requestAnimationFrame(frame);
+
+      function show(heights, nx, ny, sx, sy) {
+        sizeX = sx;
+        sizeY = sy;
+        const built = buildMesh(heights, nx, ny, sx, sy);
+        maxH = built.maxH;
+        meshSpan = Math.max(sx, sy, built.maxH, 1);
+        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, built.positions, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ARRAY_BUFFER, normalBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, built.normals, gl.STATIC_DRAW);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuf);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, built.indices, gl.STATIC_DRAW);
+        indexCount = built.indices.length;
+        indexType = gl.UNSIGNED_INT;
+      }
+
+      function frame() {
+        resize();
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        if (indexCount > 0) {
+          gl.useProgram(program);
+          const aspect = canvas.width / Math.max(1, canvas.height);
+          const mvp = multiply(perspective(0.72, aspect, meshSpan * 0.02, meshSpan * 40), camera());
+          gl.uniformMatrix4fv(mvpLoc, false, mvp);
+          gl.uniform1f(maxLoc, Math.max(maxH, 1e-6));
+          enable(positionBuf, positionLoc, 3);
+          enable(normalBuf, normalLoc, 3);
+          gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indexBuf);
+          gl.drawElements(gl.TRIANGLES, indexCount, indexType, 0);
+        }
+        requestAnimationFrame(frame);
+      }
+
+      function camera() {
+        const cx = sizeX / 2;
+        const cy = sizeY / 2;
+        const cz = maxH / 2;
+        const reach = distance * meshSpan;
+        const eye = [
+          cx + reach * Math.cos(elevation) * Math.sin(azimuth),
+          cy - reach * Math.cos(elevation) * Math.cos(azimuth),
+          cz + reach * Math.sin(elevation),
+        ];
+        return lookAt(eye, [cx, cy, cz], [0, 0, 1]);
+      }
+
+      function enable(buffer, loc, size) {
+        gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+      }
+
+      function resize() {
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+        const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+      }
+
+      return { show };
+    }
+
+    function buildMesh(heights, nx, ny, sx, sy) {
+      const positions = new Float32Array(nx * ny * 3);
+      const normals = new Float32Array(nx * ny * 3);
+      let maxH = 0;
+      const at = (i, j) => heights[Math.max(0, Math.min(ny - 1, j)) * nx + Math.max(0, Math.min(nx - 1, i))];
+      const cellX = sx / nx;
+      const cellY = sy / ny;
+      for (let j = 0; j < ny; j++) {
+        for (let i = 0; i < nx; i++) {
+          const z = heights[j * nx + i];
+          if (z > maxH) maxH = z;
+          const o = (j * nx + i) * 3;
+          positions[o] = (i + 0.5) * cellX;
+          positions[o + 1] = (j + 0.5) * cellY;
+          positions[o + 2] = z;
+          const dx = (at(i + 1, j) - at(i - 1, j)) / (2 * cellX);
+          const dy = (at(i, j + 1) - at(i, j - 1)) / (2 * cellY);
+          const len = Math.hypot(-dx, -dy, 1) || 1;
+          normals[o] = -dx / len;
+          normals[o + 1] = -dy / len;
+          normals[o + 2] = 1 / len;
+        }
+      }
+      const indices = new Uint32Array(Math.max(0, (nx - 1) * (ny - 1) * 6));
+      let k = 0;
+      for (let j = 0; j < ny - 1; j++) {
+        for (let i = 0; i < nx - 1; i++) {
+          const a = j * nx + i;
+          indices[k++] = a;
+          indices[k++] = a + nx;
+          indices[k++] = a + 1;
+          indices[k++] = a + 1;
+          indices[k++] = a + nx;
+          indices[k++] = a + nx + 1;
+        }
+      }
+      return { positions, normals, indices, maxH };
+    }
+
+    function createProgram(gl, vsSource, fsSource) {
+      const program = gl.createProgram();
+      gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vsSource));
+      gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, fsSource));
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(program));
+      }
+      return program;
+    }
+
+    function compile(gl, type, source) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+        throw new Error(gl.getShaderInfoLog(shader));
+      }
+      return shader;
+    }
+
+    function multiply(a, b) {
+      const out = new Float32Array(16);
+      for (let col = 0; col < 4; col++) {
+        for (let row = 0; row < 4; row++) {
+          out[col * 4 + row] =
+            a[row] * b[col * 4] +
+            a[4 + row] * b[col * 4 + 1] +
+            a[8 + row] * b[col * 4 + 2] +
+            a[12 + row] * b[col * 4 + 3];
+        }
+      }
+      return out;
+    }
+
+    function perspective(fov, aspect, near, far) {
+      const f = 1 / Math.tan(fov / 2);
+      const nf = 1 / (near - far);
+      return new Float32Array([
+        f / aspect, 0, 0, 0,
+        0, f, 0, 0,
+        0, 0, (far + near) * nf, -1,
+        0, 0, 2 * far * near * nf, 0,
+      ]);
+    }
+
+    function lookAt(eye, center, up) {
+      const z = norm(sub(eye, center));
+      const x = norm(cross(up, z));
+      const y = cross(z, x);
+      return new Float32Array([
+        x[0], y[0], z[0], 0,
+        x[1], y[1], z[1], 0,
+        x[2], y[2], z[2], 0,
+        -dot(x, eye), -dot(y, eye), -dot(z, eye), 1,
+      ]);
+    }
+
+    function sub(a, b) { return [a[0] - b[0], a[1] - b[1], a[2] - b[2]]; }
+    function dot(a, b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
+    function cross(a, b) {
+      return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    }
+    function norm(v) {
+      const len = Math.hypot(v[0], v[1], v[2]) || 1;
+      return [v[0] / len, v[1] / len, v[2] / len];
+    }
+  </script>
+</body>
+</html>

@@ -22,7 +22,7 @@ from app import AppHandler, reset_state  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
 from relief import build_relief, grid_shape  # noqa: E402
 from stl_mesh import load_stl  # noqa: E402
-from v3m_format import UNITS_MILLIMETRES, parse_model_relief, parse_relief_stream, write_v3m  # noqa: E402
+from v3m_format import FULL_HEIGHT_CODE, parse_version_size, parse_view_data, write_v3m  # noqa: E402
 
 
 def plate(z: float, size: float = 10.0) -> np.ndarray:
@@ -166,7 +166,7 @@ class V3mTests(unittest.TestCase):
         self._round_trip(nx=8, ny=6, height=2.5)
 
     def test_grid_larger_than_the_mini_stream_cutoff(self):
-        # 40 x 30 float32 plus the 36-byte header is past the 4096-byte mini cutoff.
+        # Large enough that the inflated grid is well past the 4096-byte mini cutoff.
         self._round_trip(nx=40, ny=30, height=7.0)
 
     def _round_trip(self, nx: int, ny: int, height: float) -> None:
@@ -176,44 +176,47 @@ class V3mTests(unittest.TestCase):
         ole = olefile.OleFileIO(io.BytesIO(blob))
         try:
             names = {"/".join(path) for path in ole.listdir()}
-            self.assertIn("ReliefData/Relief", names)
-            self.assertIn("ReliefData/rlfModelRelief", names)
-            self.assertIn("ModelObjects/ObjectData", names)
-            self.assertIn("VectorData/MaterialSize", names)
-            self.assertIn("VersionData/Version", names)
-            self.assertIn("PreviewData/Preview3D_PNG", names)
-            relief = ole.openstream("ReliefData/Relief").read()
-            parsed_nx, parsed_ny, width, height_mm, depth, parsed = parse_relief_stream(relief)
+            self.assertEqual(
+                names,
+                {
+                    "ReliefData/ViewData",
+                    "VectorData/Boundary",
+                    "VersionData/Version",
+                    "PreviewData/Preview3D_PNG",
+                },
+            )
+            view = ole.openstream("ReliefData/ViewData").read()
+            self.assertEqual(view[4:6], b"\x78\x9c")
+            version = ole.openstream("VersionData/Version").read()
+            parsed_nx, parsed_ny, width, height_mm, origin_x, origin_y = parse_version_size(version)
+            zmin, zmax, parsed = parse_view_data(view, parsed_nx, parsed_ny)
             self.assertEqual((parsed_nx, parsed_ny), (nx, ny))
             self.assertEqual(parsed.shape, (ny, nx))
             self.assertAlmostEqual(width, 12.5)
             self.assertAlmostEqual(height_mm, 8.0)
-            self.assertAlmostEqual(depth, height)
-            self.assertTrue(np.allclose(parsed, grid))
-            model = ole.openstream("ModelObjects/ObjectData").read()
-            self.assertIn(b"rlfModelRelief", model)
-            self.assertEqual(model, ole.openstream("ReliefData/rlfModelRelief").read())
-            mx, my, mwidth, mheight, mdepth, mgrid = parse_model_relief(model)
-            self.assertEqual((mx, my), (nx, ny))
-            self.assertAlmostEqual(mwidth, 12.5)
-            self.assertAlmostEqual(mheight, 8.0)
-            self.assertAlmostEqual(mdepth, height)
-            self.assertTrue(np.allclose(mgrid, grid))
-            material = ole.openstream("VectorData/MaterialSize").read()
-            marker, pad0, pad1, x0, y0, z0, x1, y1, z1 = struct.unpack("<IBB6d", material)
-            self.assertEqual(marker, 8)
-            self.assertEqual((pad0, pad1), (0, 1))
-            self.assertEqual((x0, y0, z1), (0.0, 0.0, 0.0))
-            self.assertAlmostEqual(z0, -height)
-            self.assertAlmostEqual(x1, 12.5)
-            self.assertAlmostEqual(y1, 8.0)
-            version, units = struct.unpack("<II", ole.openstream("VersionData/Version").read())
-            self.assertEqual(version, 1)
-            self.assertEqual(units, UNITS_MILLIMETRES)
+            self.assertAlmostEqual(origin_x, -6.25)
+            self.assertAlmostEqual(origin_y, -4.0)
+            self.assertAlmostEqual(zmin, 0.0)
+            self.assertAlmostEqual(zmax, height, places=5)
+            self.assertTrue(np.allclose(parsed, grid, atol=height / FULL_HEIGHT_CODE + 1e-4))
+            boundary = ole.openstream("VectorData/Boundary").read()
+            self.assertIn(b"vdLineSpan", boundary)
             preview = ole.openstream("PreviewData/Preview3D_PNG").read()
             self.assertTrue(preview.startswith(b"\x89PNG\r\n\x1a\n"))
         finally:
             ole.close()
+
+    def test_a_flat_top_uses_the_sample_full_scale_code(self):
+        grid = np.full((4, 6), 3.175, dtype=np.float32)
+        blob = write_v3m(grid, width_mm=25.4, height_mm=12.7, depth_mm=3.175)
+        ole = olefile.OleFileIO(io.BytesIO(blob))
+        try:
+            view = ole.openstream("ReliefData/ViewData").read()
+        finally:
+            ole.close()
+        raw = __import__("zlib").decompress(view[4:])
+        codes = np.frombuffer(raw, dtype="<u2", offset=8)
+        self.assertTrue(np.all(codes == FULL_HEIGHT_CODE))
 
     def test_export_from_an_stl_has_the_expected_grid(self):
         relief = build_relief(plate(5.0, 20.0), width_mm=20, depth_mm=5, resolution=16, zero_mm=0)
@@ -221,13 +224,16 @@ class V3mTests(unittest.TestCase):
         blob = write_v3m(relief.heights, relief.width_mm, relief.height_mm, relief.relief_z_mm)
         ole = olefile.OleFileIO(io.BytesIO(blob))
         try:
-            nx, ny, width, height, depth, grid = parse_relief_stream(ole.openstream("ReliefData/Relief").read())
+            nx, ny, width, height, _origin_x, _origin_y = parse_version_size(
+                ole.openstream("VersionData/Version").read()
+            )
+            _zmin, zmax, grid = parse_view_data(ole.openstream("ReliefData/ViewData").read(), nx, ny)
         finally:
             ole.close()
         self.assertEqual((nx, ny), (16, 16))
         self.assertAlmostEqual(width, 20.0)
         self.assertAlmostEqual(height, 20.0)
-        self.assertAlmostEqual(depth, 5.0, places=4)
+        self.assertAlmostEqual(zmax, 5.0, places=4)
         self.assertTrue(np.allclose(grid, 5.0, atol=1e-4))
 
 
@@ -318,16 +324,16 @@ class AppFlowTests(unittest.TestCase):
         blob = base64.b64decode(exported["file_b64"])
         ole = olefile.OleFileIO(io.BytesIO(blob))
         try:
-            nx, ny, width, height, depth, grid = parse_relief_stream(ole.openstream("ReliefData/Relief").read())
-            model = parse_model_relief(ole.openstream("ModelObjects/ObjectData").read())
+            nx, ny, width, height, _origin_x, _origin_y = parse_version_size(
+                ole.openstream("VersionData/Version").read()
+            )
+            _zmin, zmax, grid = parse_view_data(ole.openstream("ReliefData/ViewData").read(), nx, ny)
         finally:
             ole.close()
-        self.assertEqual(model[0:2], (nx, ny))
-        self.assertTrue(np.allclose(model[5], grid, atol=1e-3))
         self.assertEqual((nx, ny), (12, 12))
         self.assertAlmostEqual(width, 30.0)
         self.assertAlmostEqual(height, 30.0)
-        self.assertAlmostEqual(depth, 5.0, places=3)
+        self.assertAlmostEqual(zmax, 5.0, places=3)
         self.assertTrue(np.allclose(grid, 5.0, atol=1e-3))
 
     def _url(self, path: str) -> str:

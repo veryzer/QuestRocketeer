@@ -53,24 +53,21 @@ The mesh is rasterized onto a regular grid. Each cell stores the maximum Z of th
 
 That grid is what the preview draws and what the V3M file contains.
 
-## Why the first export imported empty
+## Why the earlier exports imported empty
 
-James imported a file from the first writer into VCarve Desktop. It showed up in the Clipart browser and then imported as an empty component.
+James imported files from the first two writers into VCarve Desktop. Each one showed up in the Clipart browser and then imported as an empty component.
 
-The browser only needs a valid OLE file and `PreviewData/Preview3D_PNG`. That preview was a real PNG, so the file was listed. The heights were a plain float grid in a stream this app invented, `ReliefData/Relief`. VCarve does not read that stream.
+The browser only needs a valid OLE file and `PreviewData/Preview3D_PNG`. Those previews were real PNGs, so the files were listed. The heights were in streams this app invented (`ReliefData/Relief`, then an uncompressed `rlfModelRelief` object). VCarve does not read either of those.
 
-A public Aspire job (Vectric's "Sweet Dreams" project file, a `.crv3d` compound file of the same kind) keeps each component's heights in `ModelObjects/ObjectData`, in an object named `rlfModelRelief`. There is no `Relief` stream. In that file the bytes after the name are a proprietary block: type field 5, then the bytes `38 96 fc 8a`, then a payload that uses every byte value about equally. It is not zlib, zstd, brotli or lz4, and it is not a repeating mask. PowerWhittle's public notes call `.v3m` / `.3dclip` height data encrypted. This app does not invent a cipher.
-
-The same job's `VectorData/MaterialSize` starts `uint32 8`, bytes `00 01`, then six float64 bounds. Z runs from minus the thickness up to 0. That job's numbers are inches because the job was set up in inches (13 × 6 × 0.75). There is no units flag in the record. A part that was merely in the wrong units would still be visible, about 25.4 times off, so the empty import was not the inch scale and not the Y direction.
+A real clipart file, `Rectangular_0.5.v3m`, uses a different stream. `ReliefData/ViewData` is a `uint32` byte count followed by zlib. Inflated, it is a float32 minimum, a float32 maximum, then one little-endian `uint16` per pixel. In that file the grid is 2000 by 2000. Code 0 is the ground and code 65001 (`0xFDE9`) is the rectangle, whose height is the float32 maximum (about 3.175 mm). The pixel counts and the millimetre size live in `VersionData/Version`, not in the height block. The outline is `VectorData/Boundary`.
 
 ## What the file contains now
 
-Lengths stay millimetres, with no division by 25.4. Use a millimetre job in VCarve. The same grid is stored in three places:
+Lengths stay millimetres, with no division by 25.4. Use a millimetre job in VCarve.
 
-- `ModelObjects/ObjectData` and `ReliefData/rlfModelRelief` hold the same `rlfModelRelief` object: pixel size, size in mm, float32 heights, and an opaque mask (every pixel 255). A Vectric relief with no opaque pixels draws nothing. Codec field 0 means this uncompressed grid. Vectric's own files use codec 5, which this writer does not emit.
-- `ReliefData/Relief` is the plain header plus the same float32 grid, so the grid can be read back without the object wrapper. Row 0 is minimum Y. Column 0 is minimum X. 0 is the base.
-- `MaterialSize` uses the public prefix. Z runs from `-depth` to 0, matching the modelling plane in the sample job (top of the stock at 0).
+- `ReliefData/ViewData` is the zlib block above. Code 0 is height 0 and code 65001 is the tallest cell. Row 0 is minimum Y. Column 0 is minimum X.
+- `VersionData/Version` records the pixel counts and the width and height in mm. The relief is centred on the origin, the same way the sample's 30 mm square is centred.
+- `VectorData/Boundary` is a four-sided rectangle around that size.
 - `PreviewData/Preview3D_PNG` is a greyscale picture of this grid, white at the tallest cell. That is the clipart thumbnail.
-- `VersionData/Version` is two `uint32` values (1, 1) and is not a Vectric license record.
 
-**VCarve has not been run on this layout.** The structural tests check the streams, the object name, the opaque mask, the Z bounds, and that the grid round-trips. If VCarve only accepts codec 5, the component can still come in empty. That is the remaining risk, and it is the thing to retest.
+**VCarve has not been run on this writer.** The tests check the stream names, the zlib block, the 65001 full-scale code, and that a grid comes back within one code of the original. Two things this one flat sample cannot prove: whether a slope should be divided by 65535 instead of 65001 (that would make heights about 1% low), and whether row 0 is the top of the job rather than the bottom.

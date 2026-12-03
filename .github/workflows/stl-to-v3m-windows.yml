@@ -1,0 +1,87 @@
+# Builds a single Windows exe of stl-to-v3m. Linux cannot cross-compile it.
+name: STL to V3M Windows exe
+
+on:
+  push:
+    branches: ["cursor/stl-to-v3m-c4c2"]
+    paths:
+      - "stl-to-v3m/**"
+      - ".github/workflows/stl-to-v3m-windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: stl-to-v3m
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: python -m pip install -r requirements.txt pyinstaller
+
+      - name: Build one-file exe
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile
+          --name stl-to-v3m
+          --add-data "web;web"
+          app.py
+
+      - name: Write a demo V3M
+        shell: pwsh
+        run: |
+          & .\dist\stl-to-v3m.exe --demo "$env:TEMP\pyramid.v3m" --resolution 16
+          if (-not (Test-Path "$env:TEMP\pyramid.v3m")) { throw "The exe did not write a V3M." }
+          if ((Get-Item "$env:TEMP\pyramid.v3m").Length -lt 64) { throw "The V3M is empty." }
+
+      - name: Open the same page
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath ".\dist\stl-to-v3m.exe" -ArgumentList @("--no-browser","--port","8765") -PassThru
+          try {
+            $ready = $false
+            foreach ($try in 1..40) {
+              try {
+                $page = Invoke-WebRequest http://127.0.0.1:8765/ -UseBasicParsing -TimeoutSec 3
+                if ($page.Content -match "STL to V3M" -and $page.Content -match "Export V3M") {
+                  $ready = $true
+                  break
+                }
+              } catch {
+                Start-Sleep -Seconds 2
+              }
+            }
+            if (-not $ready) { throw "The exe did not serve the page." }
+          } finally {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload the exe on the workflow run
+        uses: actions/upload-artifact@v4
+        with:
+          name: stl-to-v3m-windows
+          path: stl-to-v3m/dist/stl-to-v3m.exe
+          if-no-files-found: error
+
+      - name: Publish the downloadable exe
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release delete stl-to-v3m-windows --yes --cleanup-tag || true
+          gh release create stl-to-v3m-windows "stl-to-v3m/dist/stl-to-v3m.exe#stl-to-v3m.exe" \
+            --target "${{ github.sha }}" \
+            --prerelease \
+            --title "STL to V3M for Windows" \
+            --notes "One Windows program. No Python required. Double-click stl-to-v3m.exe and the same STL to V3M page opens. Close the console window to stop. Windows may warn that the file is unrecognized because it is not signed: choose More info, then Run anyway."

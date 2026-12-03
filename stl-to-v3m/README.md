@@ -47,6 +47,27 @@ Checks:
 python3 -m unittest discover -s tests -v
 ```
 
+## Windows, with nothing else installed
+
+The shareable program is one file, `stl-to-v3m.exe`. It opens this same page and writes the same V3M. No Python install is required.
+
+Download:
+
+https://github.com/veryzer/QuestRocketeer/releases/download/stl-to-v3m-windows/stl-to-v3m.exe
+
+Double-click it. A console window stays open and the browser opens the page. Close the console window to stop. Windows may say it protected your PC, because the file is not signed. Choose More info, then Run anyway.
+
+The same file is also attached to the pull request's Windows build as a downloadable artifact.
+
+To build that exe on a Windows PC, from this folder:
+
+```bat
+py -3 -m pip install -r requirements.txt pyinstaller
+py -3 -m PyInstaller --noconfirm --clean --onefile --name stl-to-v3m --add-data "web;web" app.py
+```
+
+The program is written to `dist\stl-to-v3m.exe`.
+
 ## How export works
 
 After the face is up, the mesh is rotated about X, then about Y, then the quarter-turn about Z. Positive X is the same direction as choosing +Y at 90°. Positive Y is the same direction as choosing −X at 90°. The mesh is then shifted so its lowest point is Z = 0. Width or height sets one uniform XY scale. Depth sets a separate Z scale. The zero plane then cuts off everything below it.

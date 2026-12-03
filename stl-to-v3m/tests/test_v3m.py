@@ -327,6 +327,9 @@ class AppFlowTests(unittest.TestCase):
     def test_open_preview_and_export(self):
         page = urllib.request.urlopen(self._url("/")).read().decode("utf-8")
         self.assertIn("Export V3M", page)
+        from app import PAGE
+
+        self.assertTrue(PAGE.is_file())
         self.assertIn("millimetres", page)
         self.assertIn('id="bar"', page)
         self.assertIn("Tilt about X", page)

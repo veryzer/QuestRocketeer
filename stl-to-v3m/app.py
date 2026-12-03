@@ -26,7 +26,18 @@ from relief import DEFAULT_RESOLUTION, FACES, TURNS, Relief, ReliefError, build_
 from stl_mesh import StlError, load_stl
 from v3m_format import write_v3m
 
-HERE = Path(__file__).resolve().parent
+def _app_dir() -> Path:
+    """Folder that holds ``web/index.html``.
+
+    A frozen Windows build unpacks that file next to the executable's
+    temporary copy. A normal run uses this source file's folder.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS"))
+    return Path(__file__).resolve().parent
+
+
+HERE = _app_dir()
 PAGE = HERE / "web" / "index.html"
 MAX_STL_BYTES = 32 * 1024 * 1024
 

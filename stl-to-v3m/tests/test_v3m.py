@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import AppHandler, reset_state  # noqa: E402
 from http.server import ThreadingHTTPServer  # noqa: E402
-from relief import build_relief, grid_shape  # noqa: E402
+from relief import ReliefError, build_relief, grid_shape  # noqa: E402
 from stl_mesh import load_stl  # noqa: E402
 from v3m_format import FULL_HEIGHT_CODE, parse_version_size, parse_view_data, write_v3m  # noqa: E402
 
@@ -128,6 +128,28 @@ class ReliefTests(unittest.TestCase):
         turned = build_relief(tris, "+Z", 90, resolution=8)
         self.assertAlmostEqual(turned.natural_x, 6.0)
         self.assertAlmostEqual(turned.natural_y, 4.0)
+
+    def test_tilt_about_x_and_y_in_whole_degrees(self):
+        tris = np.array([[[0, 0, 0], [4, 0, 0], [0, 6, 10]]], dtype=np.float64)
+        pitched = build_relief(tris, "+Z", 0, tilt_x=90, resolution=8)
+        face_y = build_relief(tris, "+Y", 0, resolution=8)
+        self.assertAlmostEqual(pitched.natural_x, face_y.natural_x)
+        self.assertAlmostEqual(pitched.natural_y, face_y.natural_y)
+        self.assertAlmostEqual(pitched.natural_z, face_y.natural_z)
+        rolled = build_relief(tris, "+Z", 0, tilt_y=-90, resolution=8)
+        face_x = build_relief(tris, "+X", 0, resolution=8)
+        self.assertAlmostEqual(rolled.natural_x, face_x.natural_x)
+        self.assertAlmostEqual(rolled.natural_y, face_x.natural_y)
+        self.assertAlmostEqual(rolled.natural_z, face_x.natural_z)
+        flat = np.array([[[0, 0, 0], [10, 0, 0], [0, 4, 0]]], dtype=np.float64)
+        tilted = build_relief(flat, tilt_y=45, resolution=8)
+        half = 10 / np.sqrt(2)
+        self.assertAlmostEqual(tilted.natural_x, half, places=5)
+        self.assertAlmostEqual(tilted.natural_y, 4.0, places=5)
+        self.assertAlmostEqual(tilted.natural_z, half, places=5)
+        self.assertGreater(tilted.relief_z_mm, 0.0)
+        with self.assertRaises(ReliefError):
+            build_relief(tris, tilt_x=12.5)
 
 
 class StlTests(unittest.TestCase):
@@ -259,6 +281,9 @@ class AppFlowTests(unittest.TestCase):
         self.assertIn("Export V3M", page)
         self.assertIn("millimetres", page)
         self.assertIn('id="bar"', page)
+        self.assertIn("Tilt about X", page)
+        self.assertIn("Tilt about Y", page)
+        self.assertIn("Quarter turn about Z", page)
 
         raw = write_ascii_stl(plate(4.0, 10.0))
         request = urllib.request.Request(
@@ -335,6 +360,61 @@ class AppFlowTests(unittest.TestCase):
         self.assertAlmostEqual(height, 30.0)
         self.assertAlmostEqual(zmax, 5.0, places=3)
         self.assertTrue(np.allclose(grid, 5.0, atol=1e-3))
+
+    def test_tilt_changes_preview_and_export(self):
+        raw = write_ascii_stl(plate(4.0, 10.0))
+        urllib.request.urlopen(
+            urllib.request.Request(
+                self._url("/api/open"),
+                data=raw,
+                headers={"X-Filename": "plate.stl"},
+                method="POST",
+            )
+        ).read()
+        body = json.dumps(
+            {
+                "face": "+Z",
+                "turn": 0,
+                "tilt_x": 0,
+                "tilt_y": 90,
+                "driver": "width",
+                "resolution": 16,
+                "natural": True,
+            }
+        ).encode("utf-8")
+        preview = _events(
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    self._url("/api/preview"),
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            )
+        )[-1]
+        self.assertAlmostEqual(preview["natural_x"], 4.0, places=4)
+        self.assertAlmostEqual(preview["natural_z"], 10.0, places=4)
+        self.assertAlmostEqual(preview["relief_z_mm"], 10.0, places=3)
+        self.assertEqual(preview["tilt_y"], 90)
+        exported = _events(
+            urllib.request.urlopen(
+                urllib.request.Request(
+                    self._url("/api/export"),
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            )
+        )[-1]
+        ole = olefile.OleFileIO(io.BytesIO(base64.b64decode(exported["file_b64"])))
+        try:
+            nx, ny, _width, _height, _ox, _oy = parse_version_size(ole.openstream("VersionData/Version").read())
+            _zmin, zmax, grid = parse_view_data(ole.openstream("ReliefData/ViewData").read(), nx, ny)
+        finally:
+            ole.close()
+        self.assertAlmostEqual(zmax, 10.0, places=3)
+        self.assertGreater(float(grid.max()), 9.0)
+        self.assertLess(float(grid.min()), 1.0)
 
     def _url(self, path: str) -> str:
         return f"http://127.0.0.1:{self.port}{path}"

@@ -112,6 +112,7 @@
       border-radius: 8px;
       padding: 8px 10px;
     }
+    input[type="number"] + .field-label { margin-top: 10px; }
     input:focus, select:focus, button:focus-visible {
       outline: 2px solid var(--accent);
       outline-offset: 2px;
@@ -208,6 +209,14 @@
       </fieldset>
 
       <fieldset>
+        <label class="field-label" for="tiltX">Tilt about X (degrees)</label>
+        <input id="tiltX" type="number" min="-180" max="180" step="1" value="0" disabled>
+        <label class="field-label" for="tiltY">Tilt about Y (degrees)</label>
+        <input id="tiltY" type="number" min="-180" max="180" step="1" value="0" disabled>
+        <p class="hint">Whole degrees. Applied after Face up and before the quarter turn.</p>
+      </fieldset>
+
+      <fieldset>
         <legend>Quarter turn about Z</legend>
         <div class="turns" id="turns">
           <button type="button" data-turn="0" aria-pressed="true">0°</button>
@@ -243,7 +252,7 @@
 
       <button type="button" id="export" disabled>Export V3M</button>
       <p id="status" role="status"></p>
-      <p class="footnote">The file stores millimetres, with no inch conversion. The height block matches a real V3M clipart file. Import into VCarve still needs a check.</p>
+      <p class="footnote">The file stores millimetres, with no inch conversion.</p>
     </form>
   </div>
   <script>
@@ -252,6 +261,8 @@
     const exportButton = document.getElementById("export");
     const filename = document.getElementById("filename");
     const face = document.getElementById("face");
+    const tiltX = document.getElementById("tiltX");
+    const tiltY = document.getElementById("tiltY");
     const width = document.getElementById("width");
     const height = document.getElementById("height");
     const depth = document.getElementById("depth");
@@ -265,7 +276,7 @@
     const meta = document.getElementById("meta");
     const empty = document.getElementById("empty");
     const canvas = document.getElementById("view");
-    const numberFields = [width, height, depth, resolution, zero];
+    const numberFields = [tiltX, tiltY, width, height, depth, resolution, zero];
 
     let driver = "width";
     let turn = 0;
@@ -286,6 +297,14 @@
     });
 
     face.addEventListener("change", () => schedule(true));
+    tiltX.addEventListener("change", () => {
+      tiltX.value = String(wholeDegrees(tiltX));
+      schedule(true);
+    });
+    tiltY.addEventListener("change", () => {
+      tiltY.value = String(wholeDegrees(tiltY));
+      schedule(true);
+    });
     document.getElementById("turns").addEventListener("click", (event) => {
       const button = event.target.closest("button");
       if (!button || !loaded) return;
@@ -362,6 +381,8 @@
       driver = "width";
       turn = 0;
       face.value = "+Z";
+      tiltX.value = "0";
+      tiltY.value = "0";
       for (const item of document.querySelectorAll("#turns button")) {
         item.setAttribute("aria-pressed", item.dataset.turn === "0" ? "true" : "false");
       }
@@ -405,6 +426,8 @@
       return {
         face: face.value,
         turn,
+        tilt_x: wholeDegrees(tiltX),
+        tilt_y: wholeDegrees(tiltY),
         width_mm: Number(width.value),
         height_mm: Number(height.value),
         depth_mm: Number(depth.value),
@@ -429,6 +452,7 @@
     }
 
     async function exportV3m() {
+      clearTimeout(timer);
       const id = ++requestId;
       status.textContent = "";
       exportButton.disabled = true;
@@ -543,6 +567,13 @@
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
       return new Blob([bytes], { type: "application/octet-stream" });
+    }
+
+    function wholeDegrees(field) {
+      const value = Math.round(Number(field.value));
+      if (!Number.isFinite(value)) return 0;
+      const wrapped = ((value + 180) % 360 + 360) % 360 - 180;
+      return wrapped === -180 ? 180 : wrapped;
     }
 
     function formatMm(value) {

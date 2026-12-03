@@ -47,6 +47,8 @@ def build_relief(
     face: str = "+Z",
     turn: int = 0,
     *,
+    tilt_x: float = 0,
+    tilt_y: float = 0,
     width_mm: float | None = None,
     height_mm: float | None = None,
     depth_mm: float | None = None,
@@ -61,16 +63,20 @@ def build_relief(
     plane is millimetres above the lowest point after orientation and scale;
     0 keeps the full model height.
 
-    ``progress(fraction)`` runs from 0 to 1 while the grid is rasterized.
+    ``tilt_x`` and ``tilt_y`` are whole degrees, applied after the face is up
+    and before the quarter-turn. ``progress(fraction)`` runs from 0 to 1 while
+    the grid is rasterized.
     """
     if face not in FACES:
         raise ReliefError(f"Face must be one of {', '.join(FACES)}.")
     if turn not in TURNS:
         raise ReliefError("Turn must be 0, 90, 180 or 270 degrees.")
+    pitch = _whole_degrees(tilt_x, "Tilt about X")
+    roll = _whole_degrees(tilt_y, "Tilt about Y")
     if tris.ndim != 3 or tris.shape[1:] != (3, 3):
         raise ReliefError("Expected a triangle array of shape (n, 3, 3).")
 
-    oriented = _orient(tris, face, turn)
+    oriented = _orient(tris, face, turn, pitch, roll)
     minimum = oriented.min(axis=(0, 1))
     maximum = oriented.max(axis=(0, 1))
     natural = maximum - minimum
@@ -237,12 +243,26 @@ def _edge_coeff(a: np.ndarray, b: np.ndarray) -> tuple[float, float, float]:
     return coef_x, coef_y, constant
 
 
-def _orient(tris: np.ndarray, face: str, turn: int) -> np.ndarray:
-    """Put ``face`` upward, then turn in 90 degree steps about Z.
+def _whole_degrees(value: float, name: str) -> int:
+    """Accept a whole number of degrees and fold it into -180..180."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ReliefError(f"{name} must be a whole number of degrees.") from None
+    if not np.isfinite(number) or not number.is_integer():
+        raise ReliefError(f"{name} must be a whole number of degrees.")
+    degrees = int(number) % 360
+    if degrees > 180:
+        degrees -= 360
+    return degrees
 
-    Rotations are right-handed. +Y up is a +90 degree turn about X, so the
-    original +Y axis points to +Z. The quarter-turn is counter-clockwise
-    looking down on the relief.
+
+def _orient(tris: np.ndarray, face: str, turn: int, tilt_x: int = 0, tilt_y: int = 0) -> np.ndarray:
+    """Face up, then tilt about X, then about Y, then the quarter-turn about Z.
+
+    Rotations are right-handed. +90° about X is the same turn as choosing +Y
+    up: the original +Y axis points to +Z. +90° about Y is the same turn as
+    choosing −X up. The quarter-turn is counter-clockwise looking down.
     """
     x = tris[..., 0]
     y = tris[..., 1]
@@ -259,6 +279,8 @@ def _orient(tris: np.ndarray, face: str, turn: int) -> np.ndarray:
         xr, yr, zr = -z, y, x
     else:  # -X
         xr, yr, zr = z, y, -x
+    xr, yr, zr = _rotate_x(xr, yr, zr, tilt_x)
+    xr, yr, zr = _rotate_y(xr, yr, zr, tilt_y)
     if turn == 90:
         xr, yr = -yr, xr
     elif turn == 180:
@@ -266,3 +288,19 @@ def _orient(tris: np.ndarray, face: str, turn: int) -> np.ndarray:
     elif turn == 270:
         xr, yr = yr, -xr
     return np.stack((xr, yr, zr), axis=-1)
+
+
+def _rotate_x(x: np.ndarray, y: np.ndarray, z: np.ndarray, degrees: int):
+    if degrees % 360 == 0:
+        return x, y, z
+    radians = np.deg2rad(degrees)
+    cosine, sine = np.cos(radians), np.sin(radians)
+    return x, y * cosine - z * sine, y * sine + z * cosine
+
+
+def _rotate_y(x: np.ndarray, y: np.ndarray, z: np.ndarray, degrees: int):
+    if degrees % 360 == 0:
+        return x, y, z
+    radians = np.deg2rad(degrees)
+    cosine, sine = np.cos(radians), np.sin(radians)
+    return x * cosine + z * sine, y, -x * sine + z * cosine

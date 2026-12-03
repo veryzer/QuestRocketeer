@@ -80,10 +80,18 @@ def _relief_from_body(body: dict, progress=None) -> Relief:
     tris, _name, _count = _current_tris()
     face = str(body.get("face", "+Z"))
     turn = int(body.get("turn", 0))
+    tilt_x = body.get("tilt_x", 0)
+    tilt_y = body.get("tilt_y", 0)
     resolution = int(body.get("resolution", DEFAULT_RESOLUTION))
     zero = float(body.get("zero_mm", 0))
+    common = {
+        "tilt_x": tilt_x,
+        "tilt_y": tilt_y,
+        "resolution": resolution,
+        "progress": progress,
+    }
     if body.get("natural"):
-        return build_relief(tris, face, turn, resolution=resolution, zero_mm=0.0, progress=progress)
+        return build_relief(tris, face, turn, zero_mm=0.0, **common)
     depth = body.get("depth_mm")
     depth_mm = None if depth is None else float(depth)
     if body.get("driver") == "height":
@@ -93,9 +101,8 @@ def _relief_from_body(body: dict, progress=None) -> Relief:
             turn,
             height_mm=float(body["height_mm"]),
             depth_mm=depth_mm,
-            resolution=resolution,
             zero_mm=zero,
-            progress=progress,
+            **common,
         )
     return build_relief(
         tris,
@@ -103,9 +110,8 @@ def _relief_from_body(body: dict, progress=None) -> Relief:
         turn,
         width_mm=float(body["width_mm"]),
         depth_mm=depth_mm,
-        resolution=resolution,
         zero_mm=zero,
-        progress=progress,
+        **common,
     )
 
 
@@ -198,6 +204,8 @@ class AppHandler(BaseHTTPRequestHandler):
         payload["triangles"] = count
         payload["face"] = str(body.get("face", "+Z"))
         payload["turn"] = int(body.get("turn", 0))
+        payload["tilt_x"] = int(body.get("tilt_x", 0))
+        payload["tilt_y"] = int(body.get("tilt_y", 0))
         payload["progress"] = 1
         payload["step"] = "Building relief"
         self._event(payload)
@@ -329,7 +337,7 @@ def _relief_from_args(tris: np.ndarray, args: argparse.Namespace) -> Relief:
         kwargs["width_mm"] = args.width
     elif args.height is not None:
         kwargs["height_mm"] = args.height
-    return build_relief(tris, args.face, args.turn, **kwargs)
+    return build_relief(tris, args.face, args.turn, tilt_x=args.tilt_x, tilt_y=args.tilt_y, **kwargs)
 
 
 def _print_relief(path: Path, relief: Relief) -> None:
@@ -351,14 +359,14 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--resolution", type=int, default=DEFAULT_RESOLUTION, help="cells on the longest side")
     parser.add_argument("--face", default="+Z", choices=FACES, help="which face points up")
     parser.add_argument("--turn", type=int, default=0, choices=TURNS, help="extra quarter-turns about Z")
+    parser.add_argument("--tilt-x", type=int, default=0, help="extra rotation about X, in whole degrees")
+    parser.add_argument("--tilt-y", type=int, default=0, help="extra rotation about Y, in whole degrees")
     parser.add_argument("--zero", type=float, default=0.0, help="zero plane, mm above the lowest point")
     args = parser.parse_args(argv)
 
     if args.demo:
         out = Path(args.demo)
-        relief = build_relief(_pyramid(), resolution=args.resolution, zero_mm=args.zero, depth_mm=args.depth)
-        if args.width is not None or args.height is not None:
-            relief = _relief_from_args(_pyramid(), args)
+        relief = _relief_from_args(_pyramid(), args)
         out.write_bytes(write_v3m(relief.heights, relief.width_mm, relief.height_mm, relief.relief_z_mm))
         _print_relief(out, relief)
         return

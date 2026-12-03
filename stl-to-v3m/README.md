@@ -18,7 +18,7 @@ On Windows, `py -3` works in place of `python3`. The app prints a local address,
 In the page:
 
 1. Open an STL (binary or ASCII). You can also drop the file on the preview.
-2. Choose which face is up, then a quarter-turn about Z.
+2. Choose which face is up. Tilt about X and about Y in whole degrees, then a quarter-turn about Z.
 3. Set width or height in mm. The other one follows, so proportions stay locked. Depth scales Z on its own.
 4. Set the resolution (cells across the longest side). It starts at 200 and will not go past 400.
 5. Set the zero plane, in mm above the lowest point. 0 keeps the full model height. Anything below the plane is dropped.
@@ -26,7 +26,7 @@ In the page:
 
 Opening an STL, rebuilding the preview, and writing the V3M each show a progress bar that advances while that step is running.
 
-Changing the face or the quarter-turn sets the size and the zero plane back to the whole oriented model.
+Changing the face, either tilt, or the quarter-turn sets the size and the zero plane back to the whole oriented model.
 
 The readout **X · Y · Z** is the relief in the file: footprint in X and Y, and the tallest cell above the zero plane.
 
@@ -37,7 +37,7 @@ python3 app.py --demo pyramid.v3m --resolution 32
 python3 app.py --export model.stl model.v3m --width 120 --depth 8
 ```
 
-`--height` is used only when `--width` is omitted. `--face` is `+Z`, `-Z`, `+X`, `-X`, `+Y` or `-Y`. `--turn` is 0, 90, 180 or 270. `--zero` is millimetres above the lowest point.
+`--height` is used only when `--width` is omitted. `--face` is `+Z`, `-Z`, `+X`, `-X`, `+Y` or `-Y`. `--tilt-x` and `--tilt-y` are whole degrees, applied after the face is up and before the quarter-turn. `--turn` is 0, 90, 180 or 270. `--zero` is millimetres above the lowest point.
 
 Checks:
 
@@ -47,7 +47,7 @@ python3 -m unittest discover -s tests -v
 
 ## How export works
 
-After the face and the quarter-turn, the mesh is shifted so its lowest point is Z = 0. Width or height sets one uniform XY scale. Depth sets a separate Z scale. The zero plane then cuts off everything below it.
+After the face is up, the mesh is rotated about X, then about Y, then the quarter-turn about Z. Positive X is the same direction as choosing +Y at 90°. Positive Y is the same direction as choosing −X at 90°. The mesh is then shifted so its lowest point is Z = 0. Width or height sets one uniform XY scale. Depth sets a separate Z scale. The zero plane then cuts off everything below it.
 
 The mesh is rasterized onto a regular grid. Each cell stores the maximum Z of the surface above the plane, in mm. Samples are the centres of a 2×2 split of the cell, plus every vertex, so a peak between centres is kept. A cell with no surface is 0.
 

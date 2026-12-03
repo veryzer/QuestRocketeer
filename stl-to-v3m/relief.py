@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 
 import numpy as np
@@ -13,6 +14,15 @@ TURNS = (0, 90, 180, 270)
 DEFAULT_RESOLUTION = 200
 MIN_RESOLUTION = 8
 MAX_RESOLUTION = 400
+# Triangles smaller than this many samples are walked in plain arithmetic.
+# Larger ones use the array path. Both write the same heights.
+_SMALL_SPAN = 64
+
+_cache_lock = threading.Lock()
+_cached_tris: np.ndarray | None = None
+_cached_key: tuple | None = None
+_cached_pooled: np.ndarray | None = None
+_cached_meta: tuple | None = None
 
 
 class ReliefError(ValueError):
@@ -65,7 +75,8 @@ def build_relief(
 
     ``tilt_x`` and ``tilt_y`` are whole degrees, applied after the face is up
     and before the quarter-turn. ``progress(fraction)`` runs from 0 to 1 while
-    the grid is rasterized.
+    the grid is rasterized. A later call with the same mesh, face, tilt, size
+    and resolution reuses that grid and only moves the zero plane.
     """
     if face not in FACES:
         raise ReliefError(f"Face must be one of {', '.join(FACES)}.")
@@ -75,49 +86,58 @@ def build_relief(
     roll = _whole_degrees(tilt_y, "Tilt about Y")
     if tris.ndim != 3 or tris.shape[1:] != (3, 3):
         raise ReliefError("Expected a triangle array of shape (n, 3, 3).")
-
-    oriented = _orient(tris, face, turn, pitch, roll)
-    minimum = oriented.min(axis=(0, 1))
-    maximum = oriented.max(axis=(0, 1))
-    natural = maximum - minimum
-    natural_x, natural_y, natural_z = (float(v) for v in natural)
-    if natural_x <= 0 or natural_y <= 0:
-        raise ReliefError("This mesh has no area in X or Y after that orientation.")
-
-    if width_mm is not None:
-        if width_mm <= 0:
-            raise ReliefError("Width must be greater than 0 mm.")
-        scale_xy = float(width_mm) / natural_x
-    elif height_mm is not None:
-        if height_mm <= 0:
-            raise ReliefError("Height must be greater than 0 mm.")
-        scale_xy = float(height_mm) / natural_y
-    else:
-        scale_xy = 1.0
-
-    if depth_mm is None:
-        scaled_depth = natural_z
-    else:
-        if depth_mm < 0:
-            raise ReliefError("Depth must be 0 mm or greater.")
-        scaled_depth = float(depth_mm)
-    scale_z = (scaled_depth / natural_z) if natural_z > 0 else 1.0
-
-    sized = np.empty_like(oriented)
-    sized[..., 0] = (oriented[..., 0] - minimum[0]) * scale_xy
-    sized[..., 1] = (oriented[..., 1] - minimum[1]) * scale_xy
-    sized[..., 2] = (oriented[..., 2] - minimum[2]) * scale_z
-    size_x = natural_x * scale_xy
-    size_y = natural_y * scale_xy
-
     if zero_mm < 0:
         raise ReliefError("The zero plane cannot sit below the lowest point.")
-    zero = min(float(zero_mm), scaled_depth)
+    if width_mm is not None and width_mm <= 0:
+        raise ReliefError("Width must be greater than 0 mm.")
+    if width_mm is None and height_mm is not None and height_mm <= 0:
+        raise ReliefError("Height must be greater than 0 mm.")
+    if depth_mm is not None and depth_mm < 0:
+        raise ReliefError("Depth must be 0 mm or greater.")
 
-    nx, ny = grid_shape(size_x, size_y, resolution)
-    if progress is not None:
-        progress(0.0)
-    heights = rasterize_max_z(sized, size_x, size_y, nx, ny, zero, progress)
+    key = _raster_key(face, turn, pitch, roll, width_mm, height_mm, depth_mm, resolution)
+    with _cache_lock:
+        cached = _cached_tris is tris and _cached_key == key and _cached_pooled is not None
+        pooled = _cached_pooled
+        meta = _cached_meta
+    if cached and pooled is not None and meta is not None:
+        natural_x, natural_y, natural_z, size_x, size_y, scaled_depth = meta
+        if progress is not None:
+            progress(1.0)
+    else:
+        oriented = _orient(tris, face, turn, pitch, roll)
+        minimum = oriented.min(axis=(0, 1))
+        maximum = oriented.max(axis=(0, 1))
+        natural = maximum - minimum
+        natural_x, natural_y, natural_z = (float(v) for v in natural)
+        if natural_x <= 0 or natural_y <= 0:
+            raise ReliefError("This mesh has no area in X or Y after that orientation.")
+        if width_mm is not None:
+            scale_xy = float(width_mm) / natural_x
+        elif height_mm is not None:
+            scale_xy = float(height_mm) / natural_y
+        else:
+            scale_xy = 1.0
+        if depth_mm is None:
+            scaled_depth = natural_z
+        else:
+            scaled_depth = float(depth_mm)
+        scale_z = (scaled_depth / natural_z) if natural_z > 0 else 1.0
+        sized = np.empty_like(oriented)
+        sized[..., 0] = (oriented[..., 0] - minimum[0]) * scale_xy
+        sized[..., 1] = (oriented[..., 1] - minimum[1]) * scale_xy
+        sized[..., 2] = (oriented[..., 2] - minimum[2]) * scale_z
+        size_x = natural_x * scale_xy
+        size_y = natural_y * scale_xy
+        nx, ny = grid_shape(size_x, size_y, resolution)
+        if progress is not None:
+            progress(0.0)
+        pooled = _rasterize_pooled(sized, size_x, size_y, nx, ny, progress)
+        meta = (natural_x, natural_y, natural_z, size_x, size_y, scaled_depth)
+        _store_raster(tris, key, pooled, meta)
+
+    zero = min(float(zero_mm), scaled_depth)
+    heights = _heights_above(pooled, zero)
     relief_z = float(heights.max()) if heights.size else 0.0
     return Relief(
         heights=heights,
@@ -130,6 +150,39 @@ def build_relief(
         natural_y=natural_y,
         natural_z=natural_z,
     )
+
+
+def _raster_key(
+    face: str,
+    turn: int,
+    pitch: int,
+    roll: int,
+    width_mm: float | None,
+    height_mm: float | None,
+    depth_mm: float | None,
+    resolution: int,
+) -> tuple:
+    """Everything that changes the raster. The zero plane is not part of it."""
+    clamped = max(MIN_RESOLUTION, min(MAX_RESOLUTION, int(resolution)))
+    return (
+        face,
+        turn,
+        pitch,
+        roll,
+        None if width_mm is None else float(width_mm),
+        None if height_mm is None else float(height_mm),
+        None if depth_mm is None else float(depth_mm),
+        clamped,
+    )
+
+
+def _store_raster(tris: np.ndarray, key: tuple, pooled: np.ndarray, meta: tuple) -> None:
+    global _cached_tris, _cached_key, _cached_pooled, _cached_meta
+    with _cache_lock:
+        _cached_tris = tris
+        _cached_key = key
+        _cached_pooled = pooled
+        _cached_meta = meta
 
 
 def grid_shape(size_x: float, size_y: float, resolution: int) -> tuple[int, int]:
@@ -158,6 +211,19 @@ def rasterize_max_z(
     Each cell is sampled at the centres of a 2×2 split, and every vertex is
     written into its cell, so a peak that sits between centres is kept.
     """
+    pooled = _rasterize_pooled(tris, size_x, size_y, nx, ny, progress)
+    return _heights_above(pooled, zero)
+
+
+def _rasterize_pooled(
+    tris: np.ndarray,
+    size_x: float,
+    size_y: float,
+    nx: int,
+    ny: int,
+    progress=None,
+) -> np.ndarray:
+    """Maximum surface Z in each cell, before the zero plane. Misses stay −inf."""
     sample = 2
     gx, gy = nx * sample, ny * sample
     zbuf = np.full((gy, gx), -np.inf, dtype=np.float64)
@@ -171,14 +237,80 @@ def rasterize_max_z(
     ix = np.clip(np.floor(vertices[:, 0] / size_x * gx).astype(np.int32), 0, gx - 1)
     iy = np.clip(np.floor(vertices[:, 1] / size_y * gy).astype(np.int32), 0, gy - 1)
     np.maximum.at(zbuf, (iy, ix), vertices[:, 2])
-    pooled = zbuf.reshape(ny, sample, nx, sample).max(axis=(1, 3))
-    out = np.zeros((ny, nx), dtype=np.float32)
+    return zbuf.reshape(ny, sample, nx, sample).max(axis=(1, 3))
+
+
+def _heights_above(pooled: np.ndarray, zero: float) -> np.ndarray:
+    out = np.zeros(pooled.shape, dtype=np.float32)
     above = pooled > zero
     out[above] = (pooled[above] - zero).astype(np.float32)
     return out
 
 
 def _splat_triangle(zbuf: np.ndarray, tri: np.ndarray, size_x: float, size_y: float) -> None:
+    """Write one triangle. Small ones use scalar samples; the values match the array path."""
+    if not _splat_small(zbuf, tri, size_x, size_y):
+        _splat_dense(zbuf, tri, size_x, size_y)
+
+
+def _splat_small(zbuf: np.ndarray, tri: np.ndarray, size_x: float, size_y: float) -> bool:
+    gy, gx = zbuf.shape
+    x0, y0, z0 = float(tri[0, 0]), float(tri[0, 1]), float(tri[0, 2])
+    x1, y1, z1 = float(tri[1, 0]), float(tri[1, 1]), float(tri[1, 2])
+    x2, y2, z2 = float(tri[2, 0]), float(tri[2, 1]), float(tri[2, 2])
+    minx = x0 if x0 < x1 else x1
+    if x2 < minx:
+        minx = x2
+    maxx = x0 if x0 > x1 else x1
+    if x2 > maxx:
+        maxx = x2
+    miny = y0 if y0 < y1 else y1
+    if y2 < miny:
+        miny = y2
+    maxy = y0 if y0 > y1 else y1
+    if y2 > maxy:
+        maxy = y2
+    ix0 = max(0, int(np.floor(minx / size_x * gx)))
+    ix1 = min(gx, int(np.ceil(maxx / size_x * gx)))
+    iy0 = max(0, int(np.floor(miny / size_y * gy)))
+    iy1 = min(gy, int(np.ceil(maxy / size_y * gy)))
+    if ix0 >= ix1 or iy0 >= iy1:
+        return True
+    span = (iy1 - iy0) * (ix1 - ix0)
+    if span > _SMALL_SPAN:
+        return False
+    p0, p1, p2 = tri
+    area = _cross(p0, p1, p2[0], p2[1])
+    if abs(area) < 1e-14:
+        return True
+    a0, b0, c0 = _edge_coeff(p1, p2)
+    a1, b1, c1 = _edge_coeff(p2, p0)
+    a2, b2, c2 = _edge_coeff(p0, p1)
+    eps = 1e-8 * (abs(area) + 1.0)
+    sx = size_x / gx
+    sy = size_y / gy
+    positive = area >= 0
+    for iy in range(iy0, iy1):
+        y = (iy + 0.5) * sy
+        row = zbuf[iy]
+        for ix in range(ix0, ix1):
+            x = (ix + 0.5) * sx
+            w0 = (a0 * x + b0 * y) + c0
+            w1 = (a1 * x + b1 * y) + c1
+            w2 = (a2 * x + b2 * y) + c2
+            if positive:
+                inside = (w0 >= -eps) and (w1 >= -eps) and (w2 >= -eps)
+            else:
+                inside = (w0 <= eps) and (w1 <= eps) and (w2 <= eps)
+            if not inside:
+                continue
+            height = ((w0 * z0 + w1 * z1) + w2 * z2) / area
+            if height > row[ix]:
+                row[ix] = height
+    return True
+
+
+def _splat_dense(zbuf: np.ndarray, tri: np.ndarray, size_x: float, size_y: float) -> None:
     gy, gx = zbuf.shape
     p0, p1, p2 = tri
     minx, maxx = float(tri[:, 0].min()), float(tri[:, 0].max())

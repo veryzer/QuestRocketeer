@@ -28,6 +28,8 @@ Opening an STL, rebuilding the preview, and writing the V3M each show a progress
 
 Changing the face, either tilt, or the quarter-turn sets the size and the zero plane back to the whole oriented model.
 
+Moving the zero plane reuses the height grid already built for that view, so it does not walk the triangles again. Changing the face, a tilt, the quarter-turn, the size, the depth, or the resolution does build the grid again. That first build is quicker than before, and the heights are unchanged.
+
 The readout **X · Y · Z** is the relief in the file: footprint in X and Y, and the tallest cell above the zero plane.
 
 Without the page, a 10 mm pyramid can be written from the command line:

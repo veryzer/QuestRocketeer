@@ -75,6 +75,54 @@ class ReliefTests(unittest.TestCase):
         self.assertAlmostEqual(relief.relief_z_mm, 2.5, places=4)
         self.assertTrue(np.allclose(relief.heights, 2.5))
 
+    def test_zero_plane_reuses_the_raster(self):
+        import relief as relief_module
+
+        mesh = plate(4.0, 20.0)
+        calls = {"n": 0}
+        original = relief_module._rasterize_pooled
+
+        def counted(*args, **kwargs):
+            calls["n"] += 1
+            return original(*args, **kwargs)
+
+        relief_module._rasterize_pooled = counted
+        try:
+            cold = build_relief(mesh.copy(), width_mm=30, depth_mm=5, resolution=24, zero_mm=1.25)
+            first = build_relief(mesh, width_mm=30, depth_mm=5, resolution=24, zero_mm=0)
+            self.assertEqual(calls["n"], 2)
+            warm = build_relief(mesh, width_mm=30, depth_mm=5, resolution=24, zero_mm=1.25)
+            self.assertEqual(calls["n"], 2)
+            self.assertTrue(np.array_equal(warm.heights, cold.heights))
+            self.assertEqual(warm.relief_z_mm, cold.relief_z_mm)
+            self.assertEqual(warm.zero_mm, 1.25)
+            deeper = build_relief(mesh, width_mm=30, depth_mm=8, resolution=24, zero_mm=1.25)
+            self.assertEqual(calls["n"], 3)
+            self.assertGreater(deeper.relief_z_mm, warm.relief_z_mm)
+        finally:
+            relief_module._rasterize_pooled = original
+
+    def test_small_and_dense_splats_match(self):
+        import relief as relief_module
+
+        slope = np.array(
+            [
+                [[0, 0, 0], [12, 0, 1], [0, 9, 4]],
+                [[12, 0, 1], [12, 9, 3], [0, 9, 4]],
+                [[-2, -1, 0.5], [3, -1, 2], [-2, 4, 1]],
+            ],
+            dtype=np.float64,
+        )
+        saved = relief_module._SMALL_SPAN
+        try:
+            relief_module._SMALL_SPAN = 0
+            dense = build_relief(slope.copy(), resolution=48, zero_mm=0.2)
+            relief_module._SMALL_SPAN = 10_000
+            small = build_relief(slope.copy(), resolution=48, zero_mm=0.2)
+        finally:
+            relief_module._SMALL_SPAN = saved
+        self.assertTrue(np.array_equal(dense.heights, small.heights))
+
     def test_width_locks_proportions_and_depth_is_separate(self):
         # 10 x 5 mm footprint, 4 mm tall.
         tris = np.array(
